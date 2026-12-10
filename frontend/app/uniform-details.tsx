@@ -1,6 +1,5 @@
 import React, {
     useCallback,
-    useEffect,
     useMemo,
     useState,
 } from 'react';
@@ -15,9 +14,11 @@ import {
     Image,
     ActivityIndicator,
     Alert,
+    Modal,
 } from 'react-native';
 
 import {
+    useFocusEffect,
     useLocalSearchParams,
     useRouter,
 } from 'expo-router';
@@ -138,7 +139,8 @@ export default function UniformDetailsScreen() {
             setError('');
 
             const baseUrl =
-                process.env.EXPO_PUBLIC_BACKEND_URL;
+                (process.env.EXPO_PUBLIC_BACKEND_URL || '').replace(/\/+$/, '');
+            const apiBase = baseUrl.endsWith('/api') ? baseUrl : `${baseUrl}/api`;
 
             if (!baseUrl) {
                 throw new Error(
@@ -153,7 +155,7 @@ export default function UniformDetailsScreen() {
             }
 
             const response = await fetch(
-                `${baseUrl}/uniforms/catalog/${catalogId}`,
+                `${apiBase}/uniforms/catalog/${catalogId}`,
                 {
                     method: 'GET',
                     headers: {
@@ -193,9 +195,35 @@ export default function UniformDetailsScreen() {
         }
     }, [catalogId]);
 
-    useEffect(() => {
-        loadUniform();
-    }, [loadUniform]);
+    useFocusEffect(useCallback(() => {
+        void loadUniform();
+    }, [loadUniform]));
+
+    const [deleteVisible, setDeleteVisible] = useState(false);
+    const [deleting, setDeleting] = useState(false);
+    const [deleteError, setDeleteError] = useState('');
+
+    const deleteUniform = async () => {
+        if (!isAdmin || !catalogId || deleting) return;
+        setDeleting(true);
+        setDeleteError('');
+        try {
+            const base = (process.env.EXPO_PUBLIC_BACKEND_URL || '').replace(/\/+$/, '');
+            if (!base) throw new Error('Backend URL is not configured.');
+            const api = base.endsWith('/api') ? base : `${base}/api`;
+            const token = await AsyncStorage.getItem('session_token');
+            if (!token) throw new Error('Session expired. Please login again.');
+            const response = await fetch(`${api}/uniforms/catalog/${encodeURIComponent(catalogId)}`, {
+                method: 'DELETE', headers: { Authorization: `Bearer ${token}` },
+            });
+            const data = await response.json().catch(() => null);
+            if (!response.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : `Delete failed (${response.status}).`);
+            setDeleteVisible(false);
+            router.back();
+        } catch (err: any) {
+            setDeleteError(err?.message || 'Unable to delete uniform.');
+        } finally { setDeleting(false); }
+    };
 
     const onRefresh = async () => {
         setRefreshing(true);
@@ -1136,6 +1164,17 @@ export default function UniformDetailsScreen() {
                         <Text style={styles.sectionTitle}>
                             Management
                         </Text>
+                        <TouchableOpacity style={styles.secondaryAction} onPress={() => router.push({ pathname: '/uniform-edit', params: { catalog_id: catalogId } } as any)}>
+                            <View style={styles.secondaryActionIcon}><Ionicons name="create-outline" size={23} color="#6C4DFF" /></View>
+                            <View style={{ flex: 1 }}><Text style={styles.secondaryActionTitle}>Edit Uniform</Text><Text style={styles.secondaryActionSubtitle}>Update catalogue details and components</Text></View>
+                            <Ionicons name="chevron-forward" size={22} color="#777" />
+                        </TouchableOpacity>
+                        {isAdmin && <TouchableOpacity style={styles.secondaryAction} onPress={() => { setDeleteError(''); setDeleteVisible(true); }}>
+                            <View style={[styles.secondaryActionIcon, { backgroundColor: '#FEE2E2' }]}><Ionicons name="trash-outline" size={23} color="#DC2626" /></View>
+                            <View style={{ flex: 1 }}><Text style={[styles.secondaryActionTitle, { color: '#DC2626' }]}>Delete Uniform</Text><Text style={styles.secondaryActionSubtitle}>Admin only · stock records must not exist</Text></View>
+                            <Ionicons name="chevron-forward" size={22} color="#DC2626" />
+                        </TouchableOpacity>}
+
                         <TouchableOpacity
                             activeOpacity={0.88}
                             style={styles.secondaryAction}
@@ -1276,6 +1315,19 @@ export default function UniformDetailsScreen() {
 
                 <View style={styles.bottomSpace} />
             </ScrollView>
+            <Modal visible={deleteVisible && isAdmin} transparent animationType="fade" onRequestClose={() => { if (!deleting) setDeleteVisible(false); }}>
+                <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', padding: 24 }}>
+                    <View style={{ backgroundColor: '#fff', borderRadius: 20, padding: 22 }}>
+                        <Text style={{ fontSize: 21, fontWeight: '800', color: '#DC2626' }}>Delete Uniform?</Text>
+                        <Text style={{ marginVertical: 14, color: '#333' }}>Delete {uniform?.name}? This cannot be undone. The server will reject deletion if stock records exist.</Text>
+                        {!!deleteError && <Text style={{ color: '#DC2626', marginBottom: 12 }}>{deleteError}</Text>}
+                        <View style={{ flexDirection: 'row', gap: 12 }}>
+                            <TouchableOpacity disabled={deleting} onPress={() => setDeleteVisible(false)} style={{ flex: 1, padding: 14, backgroundColor: '#EEE7FF', borderRadius: 12 }}><Text style={{ textAlign: 'center', color: '#5B3DF5', fontWeight: '700' }}>Cancel</Text></TouchableOpacity>
+                            <TouchableOpacity disabled={deleting} onPress={deleteUniform} style={{ flex: 1, padding: 14, backgroundColor: '#DC2626', borderRadius: 12 }}>{deleting ? <ActivityIndicator color="#fff" /> : <Text style={{ textAlign: 'center', color: '#fff', fontWeight: '700' }}>Delete</Text>}</TouchableOpacity>
+                        </View>
+                    </View>
+                </View>
+            </Modal>
             <ImageViewerModal
                 visible={viewerVisible}
                 images={images}

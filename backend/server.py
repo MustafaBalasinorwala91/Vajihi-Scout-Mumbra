@@ -8,8 +8,9 @@ from fastapi import (
     Depends,
     Query,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from exports.attendance_export import generate_attendance_excel
+from exports.fees_export import generate_fees_excel
 import smtplib
 import socket
 from email.mime.text import MIMEText
@@ -124,12 +125,27 @@ class NotificationRecord(BaseModel):
 class FeeRecord(BaseModel):
     fee_id: str = Field(default_factory=lambda: f"fee_{uuid.uuid4().hex[:12]}")
     user_id: str
-    month: str  # YYYY-MM
+    month: str
     amount: float
-    status: str  # paid, due
+    status: str
     paid_date: Optional[str] = None
+
     updated_by: Optional[str] = None
+    verified_by: Optional[str] = None
+    verified_by_name: Optional[str] = None
+    verified_at: Optional[datetime] = None
+
+    # Soft deletion
+    is_deleted: bool = False
+    deleted_by: Optional[str] = None
+    deleted_at: Optional[datetime] = None
+    deletion_reason: Optional[str] = None
+
+    # Correction history
+    audit_history: List[dict] = Field(default_factory=list)
+
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 # ============================================================
@@ -461,6 +477,38 @@ class UpdateFeeRequest(BaseModel):
     amount: float
     status: str
     paid_date: Optional[str] = None
+
+
+class BulkMarkFeesPaidRequest(BaseModel):
+    user_id: str
+    months: List[str]
+    paid_date: str
+
+
+class FeeCorrectionRequest(BaseModel):
+    action: str
+    reason: str = Field(min_length=5, max_length=500)
+    paid_date: Optional[str] = None
+
+
+class FeeDeleteRequest(BaseModel):
+    reason: str = Field(min_length=5, max_length=500)
+
+
+class FeeRestoreRequest(BaseModel):
+    reason: str = Field(min_length=5, max_length=500)
+
+
+class FeeSettingsRequest(BaseModel):
+    monthly_amount: float = Field(gt=0, allow_inf_nan=False)
+    billing_start_month: Optional[str] = None
+    bank_name: Optional[str] = None
+    account_name: Optional[str] = None
+    account_number: Optional[str] = None
+    ifsc_code: Optional[str] = None
+    upi_id: Optional[str] = None
+    qr_image_url: Optional[str] = None
+    admin_whatsapp: Optional[str] = None
 
 
 class CreateInventoryRequest(BaseModel):
@@ -2133,58 +2181,1115 @@ async def export_attendance(
 
 
 # ============= FEES ENDPOINTS =============
+
+
+def validate_fee_reason(reason: str):
+    reason = reason.strip()
+
+    if len(reason) < 5:
+        raise HTTPException(
+            status_code=400,
+            detail="Please provide a valid reason",
+        )
+
+    return reason
+
+
+def validate_fee_payment_date(value: str):
+    try:
+        payment_date = datetime.strptime(value, "%Y-%m-%d").date()
+
+        today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+
+        if payment_date.isoformat() != value or payment_date > today:
+            raise ValueError
+
+        return payment_date.isoformat()
+
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid payment date",
+        )
+
+
+async def apply_fee_admin_change(
+    existing: dict,
+    changes: dict,
+    action: str,
+    reason: str,
+    admin: User,
+):
+    now = datetime.now(timezone.utc)
+
+    changes = {
+        **changes,
+        "updated_by": admin.user_id,
+        "updated_at": now,
+    }
+
+    audit_entry = {
+        "audit_id": f"audit_{uuid.uuid4().hex}",
+        "fee_id": existing["fee_id"],
+        "user_id": existing["user_id"],
+        "month": existing["month"],
+        "action": action,
+        "reason": validate_fee_reason(reason),
+        "performed_by": admin.user_id,
+        "performed_by_name": admin.name,
+        "performed_at": now,
+        "before": {key: existing.get(key) for key in changes},
+        "after": changes.copy(),
+    }
+
+    result = await db.fees.update_one(
+        {
+            "fee_id": existing["fee_id"],
+            "updated_at": existing.get("updated_at"),
+            "status": existing["status"],
+            "is_deleted": (
+                True if existing.get("is_deleted", False) else {"$ne": True}
+            ),
+        },
+        {
+            "$set": changes,
+            "$push": {
+                "audit_history": audit_entry,
+            },
+        },
+    )
+
+    if result.matched_count == 0:
+        raise HTTPException(
+            status_code=409,
+            detail=("Fee record changed. Refresh and try again."),
+        )
+
+    return {
+        "message": "Fee record updated successfully",
+        "fee_id": existing["fee_id"],
+        "action": action,
+        "audit_id": audit_entry["audit_id"],
+    }
+
+
+def get_current_fee_month():
+    now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+    return now.strftime("%Y-%m")
+
+
+def get_next_fee_month():
+    now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+
+    if now.month == 12:
+        return f"{now.year + 1}-01"
+
+    return f"{now.year}-{now.month + 1:02d}"
+
+
+def validate_fee_month(month: str):
+    try:
+        parsed = datetime.strptime(month, "%Y-%m")
+
+        if parsed.strftime("%Y-%m") != month:
+            raise ValueError
+
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid month. Use YYYY-MM format",
+        )
+
+    return month
+
+
+def resolve_fee_amount(settings: dict, month: str):
+    validate_fee_month(month)
+
+    rate_history = settings.get("rate_history", [])
+
+    if not rate_history:
+        raise HTTPException(
+            status_code=400,
+            detail="Admin must initialize fee rate history",
+        )
+
+    applicable_rates = [
+        rate for rate in rate_history if rate["effective_month"] <= month
+    ]
+
+    if not applicable_rates:
+        raise HTTPException(
+            status_code=400,
+            detail="Month is before the billing start month",
+        )
+
+    selected_rate = max(
+        applicable_rates,
+        key=lambda rate: rate["effective_month"],
+    )
+
+    return selected_rate["amount"]
+
+
+async def get_fee_amount_for_month(month: str):
+    settings = await db.fee_settings.find_one(
+        {"_id": "fee_main"},
+        {"_id": 0},
+    )
+
+    if not settings:
+        raise HTTPException(
+            status_code=400,
+            detail="Admin must configure fee settings first",
+        )
+
+    return resolve_fee_amount(settings, month)
+
+
+@api_router.get("/fees/settings")
+async def get_fee_settings(
+    current_user: User = Depends(get_current_user),
+):
+    settings = await db.fee_settings.find_one(
+        {"_id": "fee_main"},
+        {"_id": 0},
+    )
+
+    if not settings:
+        return {
+            "configured": False,
+            "monthly_amount": None,
+            "current_monthly_amount": None,
+            "billing_start_month": None,
+            "rate_history": [],
+            "bank_name": None,
+            "account_name": None,
+            "account_number": None,
+            "ifsc_code": None,
+            "upi_id": None,
+            "qr_image_url": None,
+            "admin_whatsapp": None,
+        }
+
+    history = settings.get("rate_history", [])
+    current_month = get_current_fee_month()
+
+    applicable_rates = [
+        rate for rate in history if rate["effective_month"] <= current_month
+    ]
+
+    current_amount = None
+
+    if applicable_rates:
+        current_amount = max(
+            applicable_rates,
+            key=lambda rate: rate["effective_month"],
+        )["amount"]
+
+    return {
+        **settings,
+        "configured": bool(history),
+        "current_monthly_amount": current_amount,
+        "current_month": current_month,
+        "next_month": get_next_fee_month(),
+    }
+
+
+@api_router.put("/fees/settings")
+async def update_fee_settings(
+    data: FeeSettingsRequest,
+    admin: User = Depends(require_admin),
+):
+    now = datetime.now(timezone.utc)
+
+    existing = (
+        await db.fee_settings.find_one(
+            {"_id": "fee_main"},
+            {"_id": 0},
+        )
+        or {}
+    )
+
+    history = existing.get("rate_history", [])
+    billing_start = existing.get("billing_start_month")
+
+    amount = round(data.monthly_amount, 2)
+
+    if amount <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Monthly amount must be positive",
+        )
+
+    effective_month = None
+
+    # FIRST TIME CONFIGURATION
+    if not history:
+        if not data.billing_start_month:
+            raise HTTPException(
+                status_code=400,
+                detail="Billing start month is required",
+            )
+
+        billing_start = validate_fee_month(data.billing_start_month)
+
+        effective_month = billing_start
+
+        history = [
+            {
+                "effective_month": effective_month,
+                "amount": amount,
+                "updated_by": admin.user_id,
+                "updated_by_name": admin.name,
+                "updated_at": now,
+            }
+        ]
+
+    else:
+        # Billing start month cannot be changed casually.
+        if (
+            data.billing_start_month is not None
+            and data.billing_start_month != billing_start
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Billing start month cannot be changed",
+            )
+
+        latest_rate = max(
+            history,
+            key=lambda rate: rate["effective_month"],
+        )
+
+        # ONLY CHANGE PRICE WHEN AMOUNT IS DIFFERENT
+        if amount != latest_rate["amount"]:
+
+            effective_month = max(
+                get_next_fee_month(),
+                billing_start,
+            )
+
+            history = [
+                rate for rate in history if rate["effective_month"] != effective_month
+            ]
+
+            history.append(
+                {
+                    "effective_month": effective_month,
+                    "amount": amount,
+                    "updated_by": admin.user_id,
+                    "updated_by_name": admin.name,
+                    "updated_at": now,
+                }
+            )
+
+    history.sort(key=lambda rate: rate["effective_month"])
+
+    update_data = data.model_dump(
+        exclude_unset=True,
+        exclude={
+            "billing_start_month",
+            "monthly_amount",
+        },
+    )
+
+    update_data.update(
+        {
+            "monthly_amount": amount,
+            "billing_start_month": billing_start,
+            "rate_history": history,
+            "updated_by": admin.user_id,
+            "updated_at": now,
+        }
+    )
+
+    await db.fee_settings.update_one(
+        {"_id": "fee_main"},
+        {
+            "$set": update_data,
+            "$setOnInsert": {"created_at": now},
+        },
+        upsert=True,
+    )
+
+    # UPDATE FUTURE UNPAID RECORDS ONLY
+    if effective_month:
+        future_start = max(
+            effective_month,
+            get_next_fee_month(),
+        )
+
+        await db.fees.update_many(
+            {
+                "month": {"$gte": future_start},
+                "status": "due",
+                "is_deleted": {"$ne": True},
+            },
+            {
+                "$set": {
+                    "amount": amount,
+                    "updated_by": admin.user_id,
+                    "updated_at": now,
+                }
+            },
+        )
+
+    settings = await db.fee_settings.find_one(
+        {"_id": "fee_main"},
+        {"_id": 0},
+    )
+
+    return {
+        "message": "Fee settings updated successfully",
+        "effective_month": effective_month,
+        "settings": settings,
+    }
+
+
 @api_router.post("/fees")
 async def update_fee(
     fee_data: UpdateFeeRequest,
     current_user: User = Depends(get_current_user),
 ):
-    """Create or update fee record"""
     await require_permission("fees", current_user)
+
+    validate_fee_month(fee_data.month)
+
+    if fee_data.status != "paid":
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Payment corrections must be performed "
+                "through Admin correction functionality"
+            ),
+        )
+
+    if not fee_data.paid_date:
+        raise HTTPException(
+            status_code=400,
+            detail="Payment date is required",
+        )
+
     existing = await db.fees.find_one(
         {
             "user_id": fee_data.user_id,
             "month": fee_data.month,
-        }
+            "is_deleted": {"$ne": True},
+        },
+        {"_id": 0, "audit_history": 0},
     )
-    if existing:
-        await db.fees.update_one(
-            {"fee_id": existing["fee_id"]},
+
+    if not existing:
+        raise HTTPException(
+            status_code=404,
+            detail="Fee record not found. Generate fees first.",
+        )
+
+    if fee_data.amount != existing["amount"]:
+        raise HTTPException(
+            status_code=400,
+            detail="Recorded fee amount cannot be changed",
+        )
+
+    return await mark_multiple_fees_paid(
+        BulkMarkFeesPaidRequest(
+            user_id=fee_data.user_id,
+            months=[fee_data.month],
+            paid_date=fee_data.paid_date,
+        ),
+        current_user=current_user,
+    )
+
+
+@api_router.post("/fees/mark-paid")
+async def mark_multiple_fees_paid(
+    data: BulkMarkFeesPaidRequest,
+    current_user: User = Depends(get_current_user),
+):
+    await require_permission("fees", current_user)
+
+    months = sorted(set(data.months))
+
+    if not months or len(months) > 12:
+        raise HTTPException(
+            status_code=400,
+            detail="Select between 1 and 12 months",
+        )
+
+    for month in months:
+        try:
+            parsed = datetime.strptime(month, "%Y-%m")
+            if parsed.strftime("%Y-%m") != month:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid month: {month}",
+            )
+
+    try:
+        payment_date = datetime.strptime(data.paid_date, "%Y-%m-%d").date()
+
+        today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+
+        if payment_date > today:
+            raise ValueError
+
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid payment date",
+        )
+
+    member = await db.users.find_one(
+        {"user_id": data.user_id, "role": "member"},
+        {"_id": 0, "user_id": 1, "name": 1},
+    )
+
+    if not member:
+        raise HTTPException(
+            status_code=404,
+            detail="Member not found",
+        )
+
+    records = await db.fees.find(
+        {
+            "user_id": data.user_id,
+            "month": {"$in": months},
+            "is_deleted": {"$ne": True},
+        },
+        {"_id": 0, "audit_history": 0},
+    ).to_list(12)
+
+    if len(records) != len(months):
+        raise HTTPException(
+            status_code=400,
+            detail="Some selected fee records do not exist",
+        )
+
+    pending_records = [record for record in records if record["status"] == "due"]
+
+    if not pending_records:
+        raise HTTPException(
+            status_code=400,
+            detail="Selected months are already paid",
+        )
+
+    now = datetime.now(timezone.utc)
+
+    paid_months = []
+    total_amount = 0
+
+    for record in pending_records:
+        result = await db.fees.update_one(
+            {
+                "user_id": data.user_id,
+                "month": record["month"],
+                "status": "due",
+                "is_deleted": {"$ne": True},
+                "amount": record["amount"],
+                "updated_at": record.get("updated_at"),
+            },
             {
                 "$set": {
-                    "amount": fee_data.amount,
-                    "status": fee_data.status,
-                    "paid_date": fee_data.paid_date,
+                    "status": "paid",
+                    "paid_date": payment_date.isoformat(),
                     "updated_by": current_user.user_id,
+                    "verified_by": current_user.user_id,
+                    "verified_by_name": current_user.name,
+                    "verified_at": now,
+                    "updated_at": now,
                 }
             },
         )
-        message = "Fee updated successfully"
-    else:
-        new_fee = FeeRecord(
-            user_id=fee_data.user_id,
-            month=fee_data.month,
-            amount=fee_data.amount,
-            status=fee_data.status,
-            paid_date=fee_data.paid_date,
-            updated_by=current_user.user_id,
+
+        if result.modified_count:
+            paid_months.append(record["month"])
+            total_amount += record["amount"]
+
+    failed_months = [
+        record["month"]
+        for record in pending_records
+        if record["month"] not in paid_months
+    ]
+
+    if not paid_months:
+        raise HTTPException(
+            status_code=409,
+            detail="Fee records changed. Refresh and try again.",
         )
-        await db.fees.insert_one(new_fee.dict())
-        message = "Fee created successfully"
-    # Notification
-    notification = NotificationRecord(
-        user_id=fee_data.user_id,
-        title="Fee Updated",
-        message=f"Fee status for {fee_data.month} changed to {fee_data.status}",
+
+    if paid_months:
+        notification = NotificationRecord(
+            user_id=data.user_id,
+            title="Fee Payment Confirmed",
+            message=(
+                f"Your payment of Rs. {total_amount:,.2f} "
+                f"for {', '.join(paid_months)} "
+                "has been verified successfully."
+            ),
+        )
+
+        await db.notifications.insert_one(notification.model_dump())
+
+    return {
+        "message": (
+            "Payment partially verified. Refresh and review remaining months."
+            if failed_months
+            else "Fee payment verified"
+        ),
+        "failed_months": failed_months,
+        "partial_success": bool(failed_months),
+        "member_name": member["name"],
+        "paid_months": paid_months,
+        "paid_count": len(paid_months),
+        "total_amount": round(total_amount, 2),
+        "paid_date": payment_date.isoformat(),
+        "verified_by": current_user.name,
+    }
+
+
+def get_fee_year_query(year: int):
+    return {
+        "$gte": f"{year}-01",
+        "$lt": f"{year + 1}-01",
+    }
+
+
+def calculate_annual_fee_summary(records: list):
+    paid = [record for record in records if record["status"] == "paid"]
+
+    pending = [record for record in records if record["status"] == "due"]
+
+    current_month = get_current_fee_month()
+
+    outstanding = [record for record in pending if record["month"] <= current_month]
+
+    total_paid = round(sum(record["amount"] for record in paid), 2)
+
+    total_pending = round(sum(record["amount"] for record in pending), 2)
+
+    return {
+        "total_amount": round(total_paid + total_pending, 2),
+        "total_paid": total_paid,
+        "total_pending": total_pending,
+        "total_outstanding": round(sum(record["amount"] for record in outstanding), 2),
+        "paid_months": len(paid),
+        "pending_months": len(pending),
+        "deleted_months": sum(record["status"] == "deleted" for record in records),
+        "not_applicable_months": sum(
+            record["status"] == "not_applicable" for record in records
+        ),
+    }
+
+
+def build_annual_fee_records(
+    user_id: str,
+    year: int,
+    records: list,
+    settings: dict,
+    allow_projected: bool = True,
+):
+    records_by_month = {record["month"]: record for record in records}
+
+    billing_start = settings.get("billing_start_month")
+
+    history = settings.get("rate_history", [])
+
+    result = []
+
+    for month_number in range(1, 13):
+        month = f"{year}-{month_number:02d}"
+
+        existing = records_by_month.get(month)
+
+        if existing:
+            if existing.get("is_deleted", False):
+                result.append(
+                    {
+                        "fee_id": None,
+                        "user_id": user_id,
+                        "month": month,
+                        "amount": None,
+                        "status": "deleted",
+                        "paid_date": None,
+                        "selectable": False,
+                        "generated": True,
+                    }
+                )
+                continue
+
+            result.append(
+                {
+                    **existing,
+                    "selectable": existing["status"] == "due",
+                    "generated": True,
+                }
+            )
+            continue
+
+        if (
+            not allow_projected
+            or not billing_start
+            or not history
+            or month < billing_start
+        ):
+            result.append(
+                {
+                    "fee_id": None,
+                    "user_id": user_id,
+                    "month": month,
+                    "amount": 0,
+                    "status": "not_applicable",
+                    "paid_date": None,
+                    "selectable": False,
+                    "generated": False,
+                }
+            )
+            continue
+
+        amount = resolve_fee_amount(settings, month)
+
+        result.append(
+            {
+                "fee_id": None,
+                "user_id": user_id,
+                "month": month,
+                "amount": amount,
+                "status": "due",
+                "paid_date": None,
+                "selectable": True,
+                "generated": False,
+            }
+        )
+
+    return result
+
+
+@api_router.get("/fees/my/annual")
+async def get_my_annual_fees(
+    year: int = Query(ge=1900, le=9998),
+    current_user: User = Depends(get_current_user),
+):
+    settings = (
+        await db.fee_settings.find_one(
+            {"_id": "fee_main"},
+            {"_id": 0},
+        )
+        or {}
     )
-    await db.notifications.insert_one(notification.dict())
-    return {"message": message}
+
+    records = (
+        await db.fees.find(
+            {
+                "user_id": current_user.user_id,
+                "month": get_fee_year_query(year),
+            },
+            {
+                "_id": 0,
+                "audit_history": 0,
+                "deletion_reason": 0,
+                "deleted_by": 0,
+                "deleted_at": 0,
+            },
+        )
+        .sort("month", 1)
+        .to_list(None)
+    )
+
+    annual_records = build_annual_fee_records(
+        user_id=current_user.user_id,
+        year=year,
+        records=records,
+        settings=settings,
+        allow_projected=current_user.role == "member",
+    )
+
+    return {
+        "year": year,
+        "configured": bool(settings.get("rate_history")),
+        "current_month": get_current_fee_month(),
+        "billing_start_month": settings.get("billing_start_month"),
+        "summary": calculate_annual_fee_summary(annual_records),
+        "fees": annual_records,
+    }
+
+
+@api_router.get("/fees/user/{user_id}/annual")
+async def get_member_annual_fees(
+    user_id: str,
+    year: int = Query(ge=1900, le=9998),
+    current_user: User = Depends(get_current_user),
+):
+    await require_permission("fees", current_user)
+
+    member = await db.users.find_one(
+        {"user_id": user_id},
+        {
+            "_id": 0,
+            "user_id": 1,
+            "name": 1,
+            "its_no": 1,
+            "role": 1,
+        },
+    )
+
+    settings = (
+        await db.fee_settings.find_one(
+            {"_id": "fee_main"},
+            {"_id": 0},
+        )
+        or {}
+    )
+
+    records = (
+        await db.fees.find(
+            {
+                "user_id": user_id,
+                "month": get_fee_year_query(year),
+            },
+            {
+                "_id": 0,
+                "audit_history": 0,
+                "deletion_reason": 0,
+                "deleted_by": 0,
+                "deleted_at": 0,
+            },
+        )
+        .sort("month", 1)
+        .to_list(None)
+    )
+
+    if not member and not records:
+        raise HTTPException(
+            status_code=404,
+            detail="Member not found",
+        )
+
+    annual_records = build_annual_fee_records(
+        user_id=user_id,
+        year=year,
+        records=records,
+        settings=settings,
+        allow_projected=bool(member and member["role"] == "member"),
+    )
+
+    return {
+        "year": year,
+        "member": member
+        or {
+            "user_id": user_id,
+            "name": (records[0].get("historical_member_name") or "Former member"),
+            "its_no": records[0].get("historical_its_no"),
+        },
+        "is_former_member": (member is None or member.get("role") != "member"),
+        "configured": bool(settings.get("rate_history")),
+        "summary": calculate_annual_fee_summary(annual_records),
+        "fees": annual_records,
+    }
+
+
+@api_router.get("/fees/annual-summary")
+async def get_annual_fee_summary(
+    year: int = Query(ge=1900, le=9998),
+    current_user: User = Depends(get_current_user),
+):
+    await require_permission("fees", current_user)
+
+    settings = (
+        await db.fee_settings.find_one(
+            {"_id": "fee_main"},
+            {"_id": 0},
+        )
+        or {}
+    )
+
+    members = (
+        await db.users.find(
+            {"role": "member"},
+            {
+                "_id": 0,
+                "user_id": 1,
+                "name": 1,
+                "its_no": 1,
+                "picture": 1,
+            },
+        )
+        .sort("name", 1)
+        .to_list(None)
+    )
+
+    records = await db.fees.find(
+        {"month": get_fee_year_query(year)},
+        {
+            "_id": 0,
+            "audit_history": 0,
+            "deletion_reason": 0,
+            "deleted_by": 0,
+            "deleted_at": 0,
+        },
+    ).to_list(None)
+
+    records_by_user = {}
+
+    for record in records:
+        records_by_user.setdefault(record["user_id"], []).append(record)
+
+    active_member_ids = {member["user_id"] for member in members}
+
+    member_summaries = []
+
+    total_paid = 0
+    total_pending = 0
+    total_outstanding = 0
+
+    for member in members:
+        user_id = member["user_id"]
+
+        annual_records = build_annual_fee_records(
+            user_id=user_id,
+            year=year,
+            records=records_by_user.get(user_id, []),
+            settings=settings,
+        )
+
+        summary = calculate_annual_fee_summary(annual_records)
+
+        member_summaries.append(
+            {
+                **member,
+                **summary,
+                "is_former_member": False,
+            }
+        )
+
+        total_paid += summary["total_paid"]
+        total_pending += summary["total_pending"]
+        total_outstanding += summary["total_outstanding"]
+
+    # Include historical records belonging to users
+    # who are no longer active members.
+    for user_id, user_records in records_by_user.items():
+
+        if user_id in active_member_ids:
+            continue
+
+        annual_records = build_annual_fee_records(
+            user_id=user_id,
+            year=year,
+            records=user_records,
+            settings=settings,
+            allow_projected=False,
+        )
+
+        summary = calculate_annual_fee_summary(annual_records)
+
+        member_summaries.append(
+            {
+                "user_id": user_id,
+                "name": (
+                    user_records[0].get("historical_member_name")
+                    or "Former or inactive member"
+                ),
+                "its_no": user_records[0].get("historical_its_no"),
+                "picture": None,
+                "is_former_member": True,
+                **summary,
+            }
+        )
+
+        total_paid += summary["total_paid"]
+        total_pending += summary["total_pending"]
+        total_outstanding += summary["total_outstanding"]
+
+    total_amount = total_paid + total_pending
+
+    return {
+        "year": year,
+        "configured": bool(settings.get("rate_history")),
+        "total_members": len(members),
+        "total_historical_members": (len(member_summaries) - len(members)),
+        "total_amount": round(total_amount, 2),
+        "total_paid": round(total_paid, 2),
+        "total_pending": round(total_pending, 2),
+        "total_outstanding": round(total_outstanding, 2),
+        "collection_percentage": (
+            round(total_paid / total_amount * 100, 2) if total_amount else 0
+        ),
+        "members": member_summaries,
+    }
+
+
+@api_router.get("/fees/export/{year}")
+async def export_annual_fees(
+    year: int,
+    admin: User = Depends(require_admin),
+):
+    """Export annual fee records. Admin only."""
+
+    if year < 1900 or year > 9998:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid year",
+        )
+
+    settings = (
+        await db.fee_settings.find_one(
+            {"_id": "fee_main"},
+            {"_id": 0},
+        )
+        or {}
+    )
+
+    active_members = (
+        await db.users.find(
+            {"role": "member"},
+            {
+                "_id": 0,
+                "user_id": 1,
+                "name": 1,
+                "its_no": 1,
+            },
+        )
+        .sort("name", 1)
+        .to_list(None)
+    )
+
+    # Include deleted records and audit history
+    # because this is an Admin-only export.
+    raw_records = (
+        await db.fees.find(
+            {
+                "month": get_fee_year_query(year),
+            },
+            {"_id": 0},
+        )
+        .sort(
+            [
+                ("user_id", 1),
+                ("month", 1),
+            ]
+        )
+        .to_list(None)
+    )
+
+    records_by_user = {}
+
+    for record in raw_records:
+
+        records_by_user.setdefault(record["user_id"], []).append(record)
+
+    active_member_ids = {member["user_id"] for member in active_members}
+
+    export_members = []
+
+    # Active members
+    for member in active_members:
+
+        user_id = member["user_id"]
+
+        annual_records = build_annual_fee_records(
+            user_id=user_id,
+            year=year,
+            records=records_by_user.get(user_id, []),
+            settings=settings,
+            allow_projected=True,
+        )
+
+        export_members.append(
+            {
+                **member,
+                "is_former_member": False,
+                "summary": calculate_annual_fee_summary(annual_records),
+                "fees": annual_records,
+            }
+        )
+
+    # Former or inactive members
+    historical_ids = [
+        user_id for user_id in records_by_user if user_id not in active_member_ids
+    ]
+
+    historical_users = await db.users.find(
+        {"user_id": {"$in": historical_ids}},
+        {
+            "_id": 0,
+            "user_id": 1,
+            "name": 1,
+            "its_no": 1,
+        },
+    ).to_list(None)
+
+    historical_lookup = {user["user_id"]: user for user in historical_users}
+
+    for user_id in historical_ids:
+
+        user_records = records_by_user[user_id]
+
+        existing_user = historical_lookup.get(user_id, {})
+
+        historical_name = (
+            existing_user.get("name")
+            or user_records[0].get("historical_member_name")
+            or "Former or inactive member"
+        )
+
+        historical_its = existing_user.get("its_no") or user_records[0].get(
+            "historical_its_no"
+        )
+
+        annual_records = build_annual_fee_records(
+            user_id=user_id,
+            year=year,
+            records=user_records,
+            settings=settings,
+            allow_projected=False,
+        )
+
+        export_members.append(
+            {
+                "user_id": user_id,
+                "name": historical_name,
+                "its_no": historical_its,
+                "is_former_member": True,
+                "summary": calculate_annual_fee_summary(annual_records),
+                "fees": annual_records,
+            }
+        )
+
+    excel_file = generate_fees_excel(
+        year=year,
+        members=export_members,
+        raw_records=raw_records,
+        exported_by=admin.name,
+    )
+
+    filename = f"Vajihi_Scout_Fees_{year}.xlsx"
+
+    return StreamingResponse(
+        excel_file,
+        media_type=(
+            "application/vnd.openxmlformats-" "officedocument.spreadsheetml.sheet"
+        ),
+        headers={
+            "Content-Disposition": (f'attachment; filename="{filename}"'),
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @api_router.get("/fees/my")
 async def get_my_fees(current_user: User = Depends(get_current_user)):
     """Get user's own fee records"""
     fees = (
-        await db.fees.find({"user_id": current_user.user_id}, {"_id": 0})
+        await db.fees.find(
+            {
+                "user_id": current_user.user_id,
+                "is_deleted": {"$ne": True},
+            },
+            {"_id": 0, "audit_history": 0},
+        )
         .sort("month", -1)
         .to_list(1000)
     )
@@ -2198,7 +3303,13 @@ async def get_user_fees(user_id: str, current_user: User = Depends(get_current_u
     """Get specific user's fees"""
     await require_permission("fees", current_user)
     fees = (
-        await db.fees.find({"user_id": user_id}, {"_id": 0})
+        await db.fees.find(
+            {
+                "user_id": user_id,
+                "is_deleted": {"$ne": True},
+            },
+            {"_id": 0, "audit_history": 0},
+        )
         .sort("month", -1)
         .to_list(1000)
     )
@@ -2209,14 +3320,28 @@ async def get_user_fees(user_id: str, current_user: User = Depends(get_current_u
 async def get_all_fees(current_user: User = Depends(get_current_user)):
     """Get all fee records"""
     await require_permission("fees", current_user)
-    fees = await db.fees.find({}, {"_id": 0}).sort("month", -1).to_list(1000)
+    fees = (
+        await db.fees.find(
+            {"is_deleted": {"$ne": True}},
+            {"_id": 0, "audit_history": 0},
+        )
+        .sort("month", -1)
+        .to_list(1000)
+    )
     return fees
 
 
 @api_router.get("/fees/all-detailed")
 async def get_all_fees_detailed(current_user: User = Depends(get_current_user)):
     await require_permission("fees", current_user)
-    fees = await db.fees.find({}, {"_id": 0}).sort("month", -1).to_list(1000)
+    fees = (
+        await db.fees.find(
+            {"is_deleted": {"$ne": True}},
+            {"_id": 0, "audit_history": 0},
+        )
+        .sort("month", -1)
+        .to_list(1000)
+    )
     result = []
     for fee in fees:
         user = await db.users.find_one(
@@ -2239,46 +3364,374 @@ async def get_all_fees_detailed(current_user: User = Depends(get_current_user)):
     return result
 
 
+@api_router.get("/fees/deleted")
+async def get_deleted_fees(
+    year: int = Query(ge=1900, le=9998),
+    admin: User = Depends(require_admin),
+):
+    records = (
+        await db.fees.find(
+            {
+                "is_deleted": True,
+                "month": {
+                    "$gte": f"{year}-01",
+                    "$lt": f"{year + 1}-01",
+                },
+            },
+            {"_id": 0, "audit_history": 0},
+        )
+        .sort("deleted_at", -1)
+        .to_list(None)
+    )
+
+    for record in records:
+        member = await db.users.find_one(
+            {"user_id": record["user_id"]},
+            {"_id": 0, "name": 1, "its_no": 1},
+        )
+
+        record["member_name"] = member["name"] if member else "Former member"
+
+        record["its_no"] = member.get("its_no") if member else None
+
+    return {
+        "year": year,
+        "total_deleted": len(records),
+        "records": records,
+    }
+
+
+@api_router.get("/fees/audit")
+async def get_fee_audit_history(
+    year: int = Query(ge=1900, le=9998),
+    admin: User = Depends(require_admin),
+):
+    pipeline = [
+        {
+            "$match": {
+                "month": {
+                    "$gte": f"{year}-01",
+                    "$lt": f"{year + 1}-01",
+                }
+            }
+        },
+        {
+            "$unwind": "$audit_history",
+        },
+        {
+            "$replaceRoot": {
+                "newRoot": "$audit_history",
+            }
+        },
+        {
+            "$sort": {
+                "performed_at": -1,
+            }
+        },
+    ]
+
+    logs = await db.fees.aggregate(pipeline).to_list(None)
+
+    return {
+        "year": year,
+        "total_logs": len(logs),
+        "logs": logs,
+    }
+
+
 @api_router.delete("/fees/{fee_id}")
-async def delete_fee(fee_id: str, admin: User = Depends(require_admin)):
-    """Delete fee record"""
-    result = await db.fees.delete_one({"fee_id": fee_id})
-    if result.deleted_count == 0:
-        raise HTTPException(status_code=404, detail="Fee record not found")
-    return {"message": "Fee record deleted successfully"}
+async def delete_fee(
+    fee_id: str,
+    data: FeeDeleteRequest,
+    admin: User = Depends(require_admin),
+):
+    existing = await db.fees.find_one(
+        {
+            "fee_id": fee_id,
+            "is_deleted": {"$ne": True},
+        },
+        {"_id": 0},
+    )
+
+    if not existing:
+        raise HTTPException(
+            status_code=404,
+            detail="Active fee record not found",
+        )
+
+    reason = validate_fee_reason(data.reason)
+
+    return await apply_fee_admin_change(
+        existing=existing,
+        changes={
+            "is_deleted": True,
+            "deleted_by": admin.user_id,
+            "deleted_at": datetime.now(timezone.utc),
+            "deletion_reason": reason,
+        },
+        action="soft_delete",
+        reason=reason,
+        admin=admin,
+    )
+
+
+@api_router.put("/fees/{fee_id}/correct")
+async def correct_fee_record(
+    fee_id: str,
+    data: FeeCorrectionRequest,
+    admin: User = Depends(require_admin),
+):
+    existing = await db.fees.find_one(
+        {
+            "fee_id": fee_id,
+            "is_deleted": {"$ne": True},
+        },
+        {"_id": 0},
+    )
+
+    if not existing:
+        raise HTTPException(
+            status_code=404,
+            detail="Fee record not found",
+        )
+
+    reason = validate_fee_reason(data.reason)
+
+    if existing["status"] != "paid":
+        raise HTTPException(
+            status_code=400,
+            detail="Only paid records can be corrected",
+        )
+
+    if data.action == "correct_date":
+
+        if not data.paid_date:
+            raise HTTPException(
+                status_code=400,
+                detail="Payment date is required",
+            )
+
+        corrected_date = validate_fee_payment_date(data.paid_date)
+
+        if corrected_date == existing.get("paid_date"):
+            raise HTTPException(
+                status_code=400,
+                detail="Payment date is unchanged",
+            )
+
+        changes = {
+            "paid_date": corrected_date,
+        }
+
+    elif data.action == "reverse_payment":
+
+        changes = {
+            "status": "due",
+            "paid_date": None,
+            "verified_by": None,
+            "verified_by_name": None,
+            "verified_at": None,
+        }
+
+        # A reversed future payment must use
+        # the currently applicable future rate.
+        if existing["month"] > get_current_fee_month():
+            changes["amount"] = await get_fee_amount_for_month(existing["month"])
+
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid correction action",
+        )
+
+    return await apply_fee_admin_change(
+        existing=existing,
+        changes=changes,
+        action=data.action,
+        reason=reason,
+        admin=admin,
+    )
+
+
+@api_router.post("/fees/{fee_id}/restore")
+async def restore_fee_record(
+    fee_id: str,
+    data: FeeRestoreRequest,
+    admin: User = Depends(require_admin),
+):
+    existing = await db.fees.find_one(
+        {
+            "fee_id": fee_id,
+            "is_deleted": True,
+        },
+        {"_id": 0},
+    )
+
+    if not existing:
+        raise HTTPException(
+            status_code=404,
+            detail="Deleted fee record not found",
+        )
+
+    changes = {
+        "is_deleted": False,
+        "deleted_by": None,
+        "deleted_at": None,
+        "deletion_reason": None,
+    }
+
+    # Refresh the applicable amount only for
+    # unpaid future months.
+    if existing["status"] == "due" and existing["month"] > get_current_fee_month():
+        changes["amount"] = await get_fee_amount_for_month(existing["month"])
+
+    return await apply_fee_admin_change(
+        existing=existing,
+        changes=changes,
+        action="restore",
+        reason=data.reason,
+        admin=admin,
+    )
 
 
 @api_router.post("/admin/generate-fees/{month}")
 async def generate_monthly_fees(
-    month: str, amount: float, current_user: User = Depends(get_current_user)
+    month: str,
+    current_user: User = Depends(get_current_user),
 ):
-    """Generate fee records for all members"""
     await require_permission("fees", current_user)
-    users = await db.users.find({"role": "member"}, {"_id": 0}).to_list(1000)
+
+    try:
+        parsed_month = datetime.strptime(month, "%Y-%m")
+        if parsed_month.strftime("%Y-%m") != month:
+            raise ValueError
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid month. Use YYYY-MM format",
+        )
+
+    settings = await db.fee_settings.find_one({"_id": "fee_main"})
+
+    if not settings:
+        raise HTTPException(
+            status_code=400,
+            detail="Admin must configure fee settings first",
+        )
+
+    amount = await get_fee_amount_for_month(month)
+
+    users = await db.users.find(
+        {"role": "member"},
+        {"_id": 0, "user_id": 1},
+    ).to_list(1000)
+
     created_count = 0
+
     for user in users:
-        existing = await db.fees.find_one({"user_id": user["user_id"], "month": month})
-        if not existing:
-            new_fee = FeeRecord(
-                user_id=user["user_id"],
-                month=month,
-                amount=amount,
-                status="due",
-                updated_by=current_user.user_id,
-            )
-            await db.fees.insert_one(new_fee.dict())
+        new_fee = FeeRecord(
+            user_id=user["user_id"],
+            month=month,
+            amount=amount,
+            status="due",
+            updated_by=current_user.user_id,
+        )
+
+        result = await db.fees.update_one(
+            {
+                "user_id": user["user_id"],
+                "month": month,
+            },
+            {
+                "$setOnInsert": new_fee.model_dump(),
+            },
+            upsert=True,
+        )
+
+        if result.upserted_id is not None:
             created_count += 1
+
     return {
         "message": f"Generated {created_count} fee records for {month}",
+        "month": month,
+        "monthly_amount": amount,
         "total_members": len(users),
         "created": created_count,
+        "skipped": len(users) - created_count,
+    }
+
+
+@api_router.post("/admin/generate-annual-fees/{year}")
+async def generate_annual_fees(
+    year: int,
+    current_user: User = Depends(get_current_user),
+):
+    await require_permission("fees", current_user)
+
+    if year < 1900 or year > 9998:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid year",
+        )
+
+    settings = await db.fee_settings.find_one(
+        {"_id": "fee_main"},
+        {"_id": 0},
+    )
+
+    if (
+        not settings
+        or not settings.get("rate_history")
+        or not settings.get("billing_start_month")
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Admin must configure fee settings first",
+        )
+
+    billing_start = settings["billing_start_month"]
+
+    created_count = 0
+    skipped_count = 0
+    generated_months = []
+
+    for month_number in range(1, 13):
+
+        month = f"{year}-{month_number:02d}"
+
+        if month < billing_start:
+            continue
+
+        result = await generate_monthly_fees(
+            month=month,
+            current_user=current_user,
+        )
+
+        created_count += result["created"]
+        skipped_count += result["skipped"]
+
+        generated_months.append(month)
+
+    return {
+        "message": "Annual fee generation completed",
+        "year": year,
+        "created": created_count,
+        "skipped": skipped_count,
+        "generated_months": generated_months,
     }
 
 
 @api_router.post("/fees/send-reminders")
 async def send_fee_reminders(current_user: User = Depends(get_current_user)):
     await require_permission("fees", current_user)
-    due_fees = await db.fees.find({"status": "due"}, {"_id": 0}).to_list(1000)
+    due_fees = await db.fees.find(
+        {
+            "status": "due",
+            "is_deleted": {"$ne": True},
+            "month": {"$lte": get_current_fee_month()},
+        },
+        {"_id": 0, "audit_history": 0},
+    ).to_list(None)
     sent = 0
     for fee in due_fees:
         notification = NotificationRecord(
@@ -5975,13 +7428,29 @@ async def delete_user(user_id: str, admin: User = Depends(require_admin)):
     # Prevent self delete
     if user_id == admin.user_id:
         raise HTTPException(status_code=400, detail="Cannot delete your own account")
+    member = await db.users.find_one(
+        {"user_id": user_id},
+        {"_id": 0, "name": 1, "its_no": 1},
+    )
+
+    if member:
+        await db.fees.update_many(
+            {"user_id": user_id},
+            {
+                "$set": {
+                    "historical_member_name": member.get("name"),
+                    "historical_its_no": member.get("its_no"),
+                }
+            },
+        )
     result = await db.users.delete_one({"user_id": user_id})
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="User not found")
     # CLEAN RELATED DATA
     await db.user_sessions.delete_many({"user_id": user_id})
     await db.attendance.delete_many({"user_id": user_id})
-    await db.fees.delete_many({"user_id": user_id})
+    # Preserve historical financial records
+    # even when a member account is deleted.
     await db.member_uniforms.delete_many({"user_id": user_id})
     return {"message": "User deleted successfully"}
 
@@ -6008,7 +7477,20 @@ async def get_user_profile(
         {"user_id": user_id, "attendance_type": "duties"}, {"_id": 0}
     ).to_list(1000)
     # FEES
-    fees = await db.fees.find({"user_id": user_id}, {"_id": 0}).to_list(1000)
+    fees = []
+
+    if (
+        current_user.role == "admin"
+        or current_user.user_id == user_id
+        or current_user.permissions.fees
+    ):
+        fees = await db.fees.find(
+            {
+                "user_id": user_id,
+                "is_deleted": {"$ne": True},
+            },
+            {"_id": 0, "audit_history": 0},
+        ).to_list(1000)
     # UNIFORMS
     uniforms = []
     # STATS
@@ -6117,6 +7599,21 @@ async def create_admin():
     await db.attendance.create_index([("date", -1)])
     await db.attendance.create_index([("user_id", 1), ("date", -1)])
     await db.fees.create_index([("user_id", 1), ("month", 1)], unique=True)
+    await db.fees.create_index("fee_id", unique=True)
+
+    await db.fees.create_index(
+        [
+            ("month", 1),
+            ("is_deleted", 1),
+        ]
+    )
+
+    await db.fees.create_index(
+        [
+            ("is_deleted", 1),
+            ("deleted_at", -1),
+        ]
+    )
     await db.notifications.create_index([("user_id", 1)])
     await db.notifications.create_index([("created_at", -1)])
     await db.uniform_catalog.create_index("catalog_id", unique=True)

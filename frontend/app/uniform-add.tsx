@@ -22,7 +22,8 @@ import NotificationBell from '../components/common/NotificationBell';
 import ImageViewerModal from '../components/common/ImageViewerModal';
 import { useAuth } from '../contexts/AuthContext';
 
-const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
+const BACKEND_URL = (process.env.EXPO_PUBLIC_BACKEND_URL || '').replace(/\/+$/, '');
+const API_BASE = BACKEND_URL.endsWith('/api') ? BACKEND_URL : `${BACKEND_URL}/api`;
 const MAX_IMAGES = 15;
 
 type ComponentDraft = {
@@ -275,7 +276,7 @@ export default function UniformAddScreen() {
             }
 
             const response = await fetch(
-                `${BACKEND_URL}/api/uniforms/catalog`,
+                `${API_BASE}/uniforms/catalog`,
                 {
                     method: 'POST',
                     headers: {

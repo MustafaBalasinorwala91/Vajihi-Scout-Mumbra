@@ -1,3 +1,4 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import React, {
     useCallback,
     useEffect,
@@ -156,7 +157,8 @@ export default function UniformAssignScreen() {
             setError('');
 
             const baseUrl =
-                process.env.EXPO_PUBLIC_BACKEND_URL;
+                (process.env.EXPO_PUBLIC_BACKEND_URL || '').replace(/\/+$/, '');
+            const apiBase = baseUrl.endsWith('/api') ? baseUrl : `${baseUrl}/api`;
 
             if (!baseUrl) {
                 throw new Error(
@@ -164,20 +166,24 @@ export default function UniformAssignScreen() {
                 );
             }
 
+            const token = await AsyncStorage.getItem('session_token');
+            if (!token) throw new Error('Session expired. Please login again.');
             const [uniformResponse, membersResponse] =
                 await Promise.all([
                     fetch(
-                        `${baseUrl}/uniforms/catalog/${catalogId}`,
+                        `${apiBase}/uniforms/catalog/${catalogId}`,
                         {
                             method: 'GET',
+                            headers: { Authorization: `Bearer ${token}` },
                             credentials: 'include',
                         }
                     ),
 
                     fetch(
-                        `${baseUrl}/attendance/members`,
+                        `${apiBase}/attendance/members`,
                         {
                             method: 'GET',
+                            headers: { Authorization: `Bearer ${token}` },
                             credentials: 'include',
                         }
                     ),
@@ -443,7 +449,8 @@ export default function UniformAssignScreen() {
             setSubmitting(true);
 
             const baseUrl =
-                process.env.EXPO_PUBLIC_BACKEND_URL;
+                (process.env.EXPO_PUBLIC_BACKEND_URL || '').replace(/\/+$/, '');
+            const apiBase = baseUrl.endsWith('/api') ? baseUrl : `${baseUrl}/api`;
 
             if (!baseUrl) {
                 throw new Error(
@@ -451,6 +458,8 @@ export default function UniformAssignScreen() {
                 );
             }
 
+            const token = await AsyncStorage.getItem('session_token');
+            if (!token) throw new Error('Session expired. Please login again.');
             const payload = {
                 user_id: selectedMember.user_id,
                 catalog_id: catalogId,
@@ -475,10 +484,11 @@ export default function UniformAssignScreen() {
             };
 
             const response = await fetch(
-                `${baseUrl}/uniforms/assign`,
+                `${apiBase}/uniforms/assign`,
                 {
                     method: 'POST',
                     headers: {
+                        Authorization: `Bearer ${token}`,
                         'Content-Type':
                             'application/json',
                     },

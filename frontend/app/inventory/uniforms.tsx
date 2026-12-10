@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   View,
   Text,
@@ -10,7 +10,7 @@ import {
   Image,
   ActivityIndicator,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -80,7 +80,8 @@ export default function UniformsScreen() {
       setError('');
 
       const baseUrl =
-        process.env.EXPO_PUBLIC_BACKEND_URL;
+        (process.env.EXPO_PUBLIC_BACKEND_URL || '').replace(/\/+$/, '');
+      const apiBase = baseUrl.endsWith('/api') ? baseUrl : `${baseUrl}/api`;
 
       if (!baseUrl) {
         throw new Error(
@@ -95,7 +96,7 @@ export default function UniformsScreen() {
       }
 
       const response = await fetch(
-        `${baseUrl}/api/uniforms/catalog`,
+        `${apiBase}/uniforms/catalog`,
         {
           method: 'GET',
           headers: {
@@ -140,9 +141,9 @@ export default function UniformsScreen() {
     }
   }, []);
 
-  useEffect(() => {
-    loadCatalog();
-  }, [loadCatalog]);
+  useFocusEffect(useCallback(() => {
+    void loadCatalog();
+  }, [loadCatalog]));
 
   const onRefresh = async () => {
     setRefreshing(true);
