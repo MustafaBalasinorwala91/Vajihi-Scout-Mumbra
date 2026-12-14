@@ -1,12 +1,4 @@
-import React, {
-  createContext,
-  useState,
-  useContext,
-  useEffect,
-  useCallback,
-  ReactNode,
-} from 'react';
-
+import React, { createContext, useState, useContext, useEffect, useCallback, useRef, ReactNode } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 interface User {
@@ -17,18 +9,14 @@ interface User {
   phone?: string;
   email_id?: string;
   picture?: string;
-
   role: string;
-
   tag?: string;
   badge?: string;
-
   age?: string;
   birth_date?: string;
   parent_contact?: string;
   instrument?: string;
   joining_year?: string;
-
   permissions?: {
     attendance: boolean;
     inventory: boolean;
@@ -37,228 +25,108 @@ interface User {
     members: boolean;
   };
 }
-
+type Permission = keyof NonNullable<User['permissions']>;
 interface AuthContextType {
   user: User | null;
   loading: boolean;
   isAuthenticated: boolean;
-
   setUser: (user: User | null) => void;
-
-  saveUser: (
-    user: User,
-    token: string
-  ) => Promise<void>;
-
+  saveUser: (user: User, token: string) => Promise<void>;
   logout: () => Promise<void>;
-
   checkAuth: () => Promise<void>;
-
-  hasPermission: (
-    permission:
-      | 'attendance'
-      | 'inventory'
-      | 'fees'
-      | 'uniforms'
-      | 'members'
-  ) => boolean;
+  hasPermission: (permission: Permission) => boolean;
 }
-
-const AuthContext = createContext<
-  AuthContextType | undefined
->(undefined);
-
-export function AuthProvider({
-  children,
-}: {
-  children: ReactNode;
-}) {
-  const [user, setUser] = useState<User | null>(null);
-
+const AuthContext = createContext<AuthContextType | undefined>(undefined);
+const KEYS = ['user', 'session_token'];
+function validUser(value: unknown): value is User {
+  if (!value || typeof value !== 'object') return false;
+  const u = value as Partial<User>;
+  return typeof u.user_id === 'string' && !!u.user_id && typeof u.username === 'string' && typeof u.name === 'string' && typeof u.role === 'string';
+}
+async function authRequest(path: string, token: string, method = 'GET') {
+  const base = process.env.EXPO_PUBLIC_BACKEND_URL?.trim().replace(/\/+$/, '').replace(/\/api$/, '');
+  if (!base || !/^https?:\/\//i.test(base)) throw new Error('Backend URL is not configured');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch(`${base}/api/auth/${path}`, {
+      method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, signal: controller.signal,
+    });
+    const data: unknown = path === 'me' && response.ok ? await response.json() : null;
+    return { status: response.status, ok: response.ok, data };
+  } finally { clearTimeout(timer); }
+}
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [user, setUserState] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
-
-  const isAuthenticated = !!user;
-
-  const saveUser = async (
-    userData: User,
-    token: string
-  ) => {
-    await AsyncStorage.setItem(
-      'user',
-      JSON.stringify(userData)
-    );
-
-    await AsyncStorage.setItem(
-      'session_token',
-      token
-    );
-
-    setUser(userData);
-  };
-
-  const hasPermission = (
-    permission:
-      | 'attendance'
-      | 'inventory'
-      | 'fees'
-      | 'uniforms'
-      | 'members'
-  ) => {
-    if (!user) return false;
-
-    if (user.role === 'admin') return true;
-
-    return (
-      user.permissions?.[permission] ?? false
-    );
-  };
-
-  const checkAuth = useCallback(async () => {
+  const [hasSession, setHasSession] = useState(false);
+  const queue = useRef<Promise<void>>(Promise.resolve());
+  const enqueue = useCallback((work: () => Promise<void>) => {
+    const next = queue.current.then(work);
+    queue.current = next.catch(() => { });
+    return next;
+  }, []);
+  const setUser = useCallback((value: User | null) => setUserState(value), []);
+  const saveUser = useCallback((userData: User, token: string) => enqueue(async () => {
+    if (!validUser(userData) || typeof token !== 'string' || !token.trim()) throw new Error('Invalid login response');
     try {
-      const BACKEND_URL =
-        process.env.EXPO_PUBLIC_BACKEND_URL;
-
-      // Load cached user first
-      const storedUser =
-        await AsyncStorage.getItem('user');
-
-      if (storedUser) {
-        setUser(JSON.parse(storedUser));
-      }
-
-      const token =
-        await AsyncStorage.getItem(
-          'session_token'
-        );
-
-      if (!token) {
-        setLoading(false);
+      await AsyncStorage.multiSet([['user', JSON.stringify(userData)], ['session_token', token]]);
+    } catch (error) {
+      setUserState(null); setHasSession(false);
+      await AsyncStorage.multiRemove(KEYS).catch(() => { });
+      throw error;
+    }
+    setHasSession(true); setUserState(userData); setLoading(false);
+  }), [enqueue]);
+  const checkAuth = useCallback(() => enqueue(async () => {
+    try {
+      const entries = await AsyncStorage.multiGet(KEYS);
+      const stored = entries[0][1];
+      const token = entries[1][1];
+      if (!token?.trim()) {
+        setUserState(null); setHasSession(false);
+        await AsyncStorage.multiRemove(KEYS);
         return;
       }
-
-      const response = await fetch(
-        `${BACKEND_URL}/api/auth/me`,
-        {
-          method: 'GET',
-          headers: {
-            'Content-Type':
-              'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-        }
-      );
-
-      if (response.ok) {
-        const userData =
-          await response.json();
-
-        setUser(userData);
-
-        await AsyncStorage.setItem(
-          'user',
-          JSON.stringify(userData)
-        );
-      } else {
-        await AsyncStorage.removeItem(
-          'session_token'
-        );
-
-        await AsyncStorage.removeItem(
-          'user'
-        );
-
-        setUser(null);
+      let cached: User | null = null;
+      try { const parsed: unknown = stored ? JSON.parse(stored) : null; if (validUser(parsed)) cached = parsed; } catch { /* Ignore malformed cache. */ }
+      setHasSession(true); setUserState(cached);
+      const response = await authRequest('me', token);
+      if (response.status === 401 || response.status === 403) {
+        setUserState(null); setHasSession(false);
+        await AsyncStorage.multiRemove(KEYS);
+      } else if (response.ok && validUser(response.data)) {
+        setUserState(response.data);
+        await AsyncStorage.setItem('user', JSON.stringify(response.data));
       }
-    } catch (error) {
-      console.error(
-        'Auth check failed:',
-        error
-      );
-
-      // DON'T logout user on network failure
-      // Keep cached user
-    } finally {
-      setLoading(false);
+      // Other failures retain the cached profile; the server still authorizes every protected request.
+    } catch { if (__DEV__) console.warn('Session verification or storage unavailable.'); }
+    finally { setLoading(false); }
+  }), [enqueue]);
+  const logout = useCallback(async () => {
+    let token: string | null = null;
+    await enqueue(async () => {
+      setUserState(null); setHasSession(false); setLoading(false);
+      try { token = await AsyncStorage.getItem('session_token'); }
+      finally { await AsyncStorage.multiRemove(KEYS); }
+    });
+    if (token) {
+      try {
+        const response = await authRequest('logout', token, 'POST');
+        if (!response.ok && response.status !== 401 && __DEV__) console.warn('Remote session revocation was not confirmed.');
+      } catch { if (__DEV__) console.warn('Remote session revocation was not confirmed.'); }
     }
-  }, []);
-
-  const logout = async () => {
-    try {
-      const BACKEND_URL =
-        process.env.EXPO_PUBLIC_BACKEND_URL;
-
-      const token =
-        await AsyncStorage.getItem(
-          'session_token'
-        );
-
-      if (token) {
-        await fetch(
-          `${BACKEND_URL}/api/auth/logout`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type':
-                'application/json',
-              Authorization: `Bearer ${token}`,
-            },
-          }
-        );
-      }
-    } catch (error) {
-      console.error(
-        'Logout failed:',
-        error
-      );
-    } finally {
-      await AsyncStorage.removeItem(
-        'session_token'
-      );
-
-      await AsyncStorage.removeItem(
-        'user'
-      );
-
-      setUser(null);
-    }
-  };
-
-  useEffect(() => {
-    checkAuth();
-  }, [checkAuth]);
-
-  return (
-    <AuthContext.Provider
-      value={{
-        user,
-        loading,
-        isAuthenticated,
-
-        setUser,
-
-        saveUser,
-
-        logout,
-
-        checkAuth,
-
-        hasPermission,
-      }}
-    >
-      {children}
-    </AuthContext.Provider>
-  );
+  }, [enqueue]);
+  const isAuthenticated = hasSession && !!user;
+  const hasPermission = useCallback((permission: Permission) => {
+    if (!isAuthenticated || !user) return false;
+    return user.role === 'admin' || user.permissions?.[permission] === true;
+  }, [isAuthenticated, user]);
+  useEffect(() => { void checkAuth(); }, [checkAuth]);
+  return <AuthContext.Provider value={{ user, loading, isAuthenticated, setUser, saveUser, logout, checkAuth, hasPermission }}>{children}</AuthContext.Provider>;
 }
-
 export function useAuth() {
-  const context =
-    useContext(AuthContext);
-
-  if (!context) {
-    throw new Error(
-      'useAuth must be used within an AuthProvider'
-    );
-  }
-
+  const context = useContext(AuthContext);
+  if (!context) throw new Error('useAuth must be used within an AuthProvider');
   return context;
 }

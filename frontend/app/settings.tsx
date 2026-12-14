@@ -1,96 +1,117 @@
-import React, { useEffect, useState } from 'react';
-
-
-
+import React, { useEffect, useRef, useState } from 'react';
 import {
-
     ActivityIndicator,
-
     Alert,
-
     KeyboardAvoidingView,
-
     Linking,
-
     Modal,
-
     Platform,
-
     ScrollView,
-
     StyleSheet,
-
     Switch,
-
     Text,
-
     TextInput,
-
     TouchableOpacity,
-
     View,
-
 } from 'react-native';
-
-
-
 import { LinearGradient } from 'expo-linear-gradient';
-
 import { Ionicons, MaterialIcons } from '@expo/vector-icons';
-
 import AsyncStorage from '@react-native-async-storage/async-storage';
-
 import { useRouter } from 'expo-router';
-
-
-
+import Constants from 'expo-constants';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { isAxiosError } from 'axios';
+import api from '../services/api';
 import { wp, hp } from '../utils/responsive';
-
 import { rf } from '../utils/fonts';
-
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme } from '../contexts/ThemeContext';
-
-
-
-const ENV_BASE_URL = process.env.EXPO_PUBLIC_BACKEND_URL || '';
-
-const API_BASE_URL = `${ENV_BASE_URL.replace(/\/$/, '')}/api`;
-
-
-
 const STORAGE_KEYS = {
-    darkMode: 'vajihi_settings_dark_mode',
-    notifications: 'vajihi_settings_notifications',
-    privacyMode: 'vajihi_settings_privacy_mode',
     language: 'vajihi_settings_language',
     country: 'vajihi_settings_country',
 };
-
-
-const TOKEN_KEYS = ['session_token', 'sessionToken', 'auth_token', 'token'];
-
-
+const PASSWORD_POLICY = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&]).{8,}$/;
+function errorMessage(error: unknown) {
+    if (isAxiosError(error) && typeof error.response?.data?.detail === 'string') return error.response.data.detail;
+    return 'Please check your connection and try again.';
+}
 
 type ModalType = 'password' | 'language' | 'socials' | null;
-
-
+function SettingsCard({
+    icon,
+    title,
+    subtitle,
+    right,
+    onPress,
+    danger = false,
+}: {
+    icon: React.ComponentProps<typeof Ionicons>['name'];
+    title: string;
+    subtitle: string;
+    right?: React.ReactNode;
+    onPress?: () => void;
+    danger?: boolean;
+}) {
+    const { theme, darkMode } = useTheme();
+    const Container = onPress ? TouchableOpacity : View;
+    return (
+        <Container
+            {...(onPress ? { activeOpacity: 0.8, onPress, accessibilityRole: 'button' as const } : {})}
+            style={[
+                styles.card,
+                {
+                    backgroundColor: theme.card,
+                    borderColor: theme.border,
+                    elevation: darkMode ? 0 : 4,
+                },
+            ]}
+        >
+            <View style={styles.cardLeft}>
+                <View
+                    style={[
+                        styles.iconContainer,
+                        {
+                            backgroundColor: danger ? theme.dangerBackground : theme.iconBackground,
+                        },
+                    ]}
+                >
+                    <Ionicons
+                        name={icon}
+                        size={22}
+                        color={danger ? theme.danger : theme.accent}
+                    />
+                </View>
+                <View style={{ flex: 1 }}>
+                    <Text
+                        style={[
+                            styles.cardTitle,
+                            {
+                                color: danger ? theme.danger : theme.title,
+                            },
+                        ]}
+                    >
+                        {title}
+                    </Text>
+                    <Text style={[styles.cardSubtitle, { color: theme.subtitle }]}>
+                        {subtitle}
+                    </Text>
+                </View>
+            </View>
+            {right}
+        </Container>
+    );
+}
 
 export default function SettingsScreen() {
-
     const router = useRouter();
-
-    const { logout } = useAuth();
+    const { logout, user } = useAuth();
+    const insets = useSafeAreaInsets();
+    const version = Constants.expoConfig?.version ?? 'Unknown';
     const { darkMode, theme, setDarkMode } = useTheme();
-
     const [notifications, setNotifications] = useState(true);
     const [privacyMode, setPrivacyMode] = useState(true);
-
-
-
     const [language, setLanguage] = useState('English');
     const [country, setCountry] = useState('India');
-
     const [socials, setSocials] = useState({
         instagram_id: '',
         instagram_link: '',
@@ -99,1206 +120,349 @@ export default function SettingsScreen() {
         youtube_id: '',
         youtube_link: '',
     });
-
     const [modalType, setModalType] = useState<ModalType>(null);
-
     const [savingPassword, setSavingPassword] = useState(false);
-
-
-
     const [oldPassword, setOldPassword] = useState('');
-
     const [newPassword, setNewPassword] = useState('');
-
     const [confirmPassword, setConfirmPassword] = useState('');
-
-
-
     const [loadingSettings, setLoadingSettings] = useState(true);
-
     const [savingNotificationPreference, setSavingNotificationPreference] = useState(false);
-
-
-
-    const getToken = async () => {
-
-        for (const key of TOKEN_KEYS) {
-
-            const value = await AsyncStorage.getItem(key);
-
-            if (value) return value;
-
-        }
-
-        return null;
-
-    };
-
-
-
-    const loadSettings = async () => {
-
-        try {
-
-            const [
-
-
-                savedNotifications,
-
-                savedPrivacyMode,
-
-                savedLanguage,
-
-                savedCountry,
-
-            ] = await Promise.all([
-
-
-                AsyncStorage.getItem(STORAGE_KEYS.notifications),
-
-                AsyncStorage.getItem(STORAGE_KEYS.privacyMode),
-
-                AsyncStorage.getItem(STORAGE_KEYS.language),
-
-                AsyncStorage.getItem(STORAGE_KEYS.country),
-
-            ]);
-
-
-
-
-            if (savedNotifications !== null) setNotifications(savedNotifications === 'true');
-
-            if (savedPrivacyMode !== null) setPrivacyMode(savedPrivacyMode === 'true');
-
-            if (savedLanguage) setLanguage(savedLanguage);
-
-            if (savedCountry) setCountry(savedCountry);
-
-
-
-            // Notification preference is also stored on the server so it can
-
-            // control future push/in-app notifications.
-
-            const token = await getToken();
-
-            if (token && API_BASE_URL) {
-
-                const response = await fetch(`${API_BASE_URL}/settings/preferences`, {
-
-                    headers: {
-
-                        Authorization: `Bearer ${token}`,
-
-                    },
-
-                });
-
-
-
-                if (response.ok) {
-
-                    const data = await response.json();
-
-
-
-                    if (typeof data.notifications_enabled === 'boolean') {
-
-                        setNotifications(data.notifications_enabled);
-
-                        await AsyncStorage.setItem(
-
-                            STORAGE_KEYS.notifications,
-
-                            String(data.notifications_enabled)
-
-                        );
-
-                    }
-
-
-
-                    if (typeof data.privacy_mode === 'boolean') {
-
-                        setPrivacyMode(data.privacy_mode);
-
-                        await AsyncStorage.setItem(
-
-                            STORAGE_KEYS.privacyMode,
-
-                            String(data.privacy_mode)
-
-                        );
-
-                    }
-
-                }
-
-            }
-            // Load organisation social media details
-            if (API_BASE_URL) {
-                try {
-                    const aboutResponse = await fetch(
-                        `${API_BASE_URL}/about/settings`,
-                        token
-                            ? {
-                                headers: {
-                                    Authorization: `Bearer ${token}`,
-                                },
-                            }
-                            : undefined
-                    );
-
-                    if (aboutResponse.ok) {
-                        const aboutData = await aboutResponse.json();
-
-                        setSocials({
-                            instagram_id: aboutData?.instagram_id || '',
-                            instagram_link: aboutData?.instagram_link || '',
-                            whatsapp_number: aboutData?.whatsapp_number || '',
-                            whatsapp_link: aboutData?.whatsapp_link || '',
-                            youtube_id: aboutData?.youtube_id || '',
-                            youtube_link: aboutData?.youtube_link || '',
-                        });
-                    }
-                } catch (error) {
-                    console.log('Socials load error:', error);
-                }
-            }
-
-        } catch (error) {
-
-            console.log('Settings load error:', error);
-
-        } finally {
-
-            setLoadingSettings(false);
-
-        }
-
-    };
-
-
-
+    const [preferencesReady, setPreferencesReady] = useState(false);
+    const [loadAttempt, setLoadAttempt] = useState(0);
+    const preferenceBusy = useRef(false);
+    const passwordBusy = useRef(false);
+    const logoutBusy = useRef(false);
+    const [loggingOut, setLoggingOut] = useState(false);
     useEffect(() => {
-
-        loadSettings();
-
-    }, []);
-
-
-
-    const saveLocalSetting = async (key: string, value: boolean) => {
-
-        await AsyncStorage.setItem(key, String(value));
-
-    };
-
-
-
-    const updateNotificationPreference = async (value: boolean) => {
-
-        setNotifications(value);
-
-        await saveLocalSetting(STORAGE_KEYS.notifications, value);
-
-
-
-        const token = await getToken();
-
-        if (!token || !API_BASE_URL) return;
-
-
-
-        try {
-
-            setSavingNotificationPreference(true);
-
-
-
-            const response = await fetch(`${API_BASE_URL}/settings/preferences`, {
-
-                method: 'PUT',
-
-                headers: {
-
-                    'Content-Type': 'application/json',
-
-                    Authorization: `Bearer ${token}`,
-
-                },
-
-                body: JSON.stringify({
-
-                    notifications_enabled: value,
-
-                }),
-
-            });
-
-
-
-            if (!response.ok) {
-
-                throw new Error('Unable to save notification preference');
-
-            }
-
-        } catch (error) {
-
-            console.log('Notification preference save error:', error);
-
-            Alert.alert(
-
-                'Saved on this device',
-
-                'The notification setting was saved locally, but the server could not be updated.'
-
-            );
-
-        } finally {
-
-            setSavingNotificationPreference(false);
-
+        let active = true;
+        const controller = new AbortController();
+        setLoadingSettings(true);
+        setPreferencesReady(false);
+        setSocials({ instagram_id: '', instagram_link: '', whatsapp_number: '', whatsapp_link: '', youtube_id: '', youtube_link: '' });
+        async function load() {
+            try {
+                const [local, prefs, about] = await Promise.allSettled([
+                    AsyncStorage.multiGet([STORAGE_KEYS.language, STORAGE_KEYS.country]),
+                    api.get('/settings/preferences', { signal: controller.signal }),
+                    api.get('/about/settings', { signal: controller.signal }),
+                ]);
+                if (!active) return;
+                if (local.status === 'fulfilled') {
+                    const values = Object.fromEntries(local.value);
+                    setLanguage(values[STORAGE_KEYS.language] || 'English');
+                    setCountry(values[STORAGE_KEYS.country] || 'India');
+                }
+                if (prefs.status === 'fulfilled') {
+                    const data = prefs.value.data;
+                    if (typeof data.notifications_enabled === 'boolean' && typeof data.privacy_mode === 'boolean') {
+                        setNotifications(data.notifications_enabled);
+                        setPrivacyMode(data.privacy_mode);
+                        setPreferencesReady(true);
+                    }
+                }
+                if (about.status === 'fulfilled') {
+                    const d = about.value.data;
+                    const str = (v: unknown) => typeof v === 'string' ? v : '';
+                    setSocials({ instagram_id: str(d?.instagram_id), instagram_link: str(d?.instagram_link), whatsapp_number: str(d?.whatsapp_number), whatsapp_link: str(d?.whatsapp_link), youtube_id: str(d?.youtube_id), youtube_link: str(d?.youtube_link) });
+                }
+            } finally { if (active) setLoadingSettings(false); }
         }
-
-    };
-
-
-
-    const updatePrivacyPreference = async (value: boolean) => {
-
-        setPrivacyMode(value);
-
-        await saveLocalSetting(STORAGE_KEYS.privacyMode, value);
-
-
-
-        const token = await getToken();
-
-        if (!token || !API_BASE_URL) return;
-
-
-
+        void load();
+        return () => { active = false; controller.abort(); };
+    }, [user?.user_id, loadAttempt]);
+    const updatePreferences = async (values: { notifications_enabled?: boolean; privacy_mode?: boolean }) => {
+        if (preferenceBusy.current || !preferencesReady) return;
+        preferenceBusy.current = true;
+        setSavingNotificationPreference(true);
         try {
-
-            const response = await fetch(`${API_BASE_URL}/settings/preferences`, {
-
-                method: 'PUT',
-
-                headers: {
-
-                    'Content-Type': 'application/json',
-
-                    Authorization: `Bearer ${token}`,
-
-                },
-
-                body: JSON.stringify({
-
-                    privacy_mode: value,
-
-                }),
-
-            });
-
-
-
-            if (!response.ok) {
-
-                throw new Error('Unable to save privacy preference');
-
-            }
-
+            const { data } = await api.put('/settings/preferences', values);
+            setNotifications(data.notifications_enabled);
+            setPrivacyMode(data.privacy_mode);
         } catch (error) {
-
-            console.log('Privacy preference save error:', error);
-
-            Alert.alert(
-
-                'Saved on this device',
-
-                'The privacy setting was saved locally, but the server could not be updated.'
-
-            );
-
-        }
-
+            setPreferencesReady(false);
+            Alert.alert('Unable to confirm settings', errorMessage(error) + ' Reload preferences before trying again.');
+        } finally { preferenceBusy.current = false; setSavingNotificationPreference(false); }
     };
-
-
-
-    const updateDarkMode = async (value: boolean) => {
-
-        setDarkMode(value);
-
-        await saveLocalSetting(STORAGE_KEYS.darkMode, value);
-
+    const updateNotificationPreference = (value: boolean) => updatePreferences({ notifications_enabled: value });
+    const updatePrivacyPreference = (value: boolean) => updatePreferences({ privacy_mode: value });
+    const updateDarkMode = (value: boolean) => { if (!preferenceBusy.current) void setDarkMode(value); };
+    const closePassword = () => {
+        if (passwordBusy.current) return;
+        setOldPassword(''); setNewPassword(''); setConfirmPassword(''); setModalType(null);
     };
-
-
-
+    const openSocial = async (url: string) => {
+        if (!/^https:\/\/[^\s/]+/i.test(url)) { Alert.alert('Invalid link', 'A valid HTTPS link is required.'); return; }
+        try { await Linking.openURL(url); } catch { Alert.alert('Unable to open link', 'Please try again.'); }
+    };
     const handleLogout = async () => {
-
         Alert.alert(
-
             'Logout',
-
             'Are you sure you want to logout?',
-
             [
-
                 {
-
                     text: 'Cancel',
-
                     style: 'cancel',
-
                 },
-
                 {
-
                     text: 'Logout',
-
                     style: 'destructive',
-
                     onPress: async () => {
-
-                        await logout();
-
-                        router.replace('/login');
-
+                        if (logoutBusy.current) return;
+                        logoutBusy.current = true; setLoggingOut(true);
+                        try { await logout(); router.replace('/login'); }
+                        catch { Alert.alert('Logout failed', 'Please try again.'); }
+                        finally { logoutBusy.current = false; setLoggingOut(false); }
                     },
-
                 },
-
             ]
-
         );
-
     };
-
-
-
     const openContact = async (type: 'email' | 'phone') => {
-
         const url =
-
             type === 'email'
-
                 ? 'mailto:vajihiscoutmumbra@gmail.com'
-
                 : 'tel:+919930585875';
-
-
-
         try {
-
             const supported = await Linking.canOpenURL(url);
-
-
-
             if (!supported) {
-
                 Alert.alert(
-
                     type === 'email' ? 'Email unavailable' : 'Calling unavailable',
-
                     type === 'email'
-
                         ? 'No email application is available on this device.'
-
                         : 'No calling application is available on this device.'
-
                 );
-
                 return;
-
             }
-
-
-
             await Linking.openURL(url);
-
         } catch {
-
             Alert.alert('Unable to open', 'Please try again on your device.');
-
         }
-
     };
-
-
-
     const handleContact = () => {
-
         Alert.alert(
-
             'Contact Us',
-
             'Vajihi Scout Mumbra\n\nEmail: vajihiscoutmumbra@gmail.com\nPhone: +91 9930585875',
-
             [
-
                 {
-
                     text: 'Email',
-
                     onPress: () => openContact('email'),
-
                 },
-
                 {
-
                     text: 'Call',
-
                     onPress: () => openContact('phone'),
-
                 },
-
                 {
-
                     text: 'Close',
-
                     style: 'cancel',
-
                 },
-
             ]
-
         );
-
     };
-
-
-
     const handleChangePassword = async () => {
-
-        if (!oldPassword.trim()) {
-
-            Alert.alert('Required', 'Please enter your current password.');
-
-            return;
-
-        }
-
-
-
-        if (newPassword.length < 6) {
-
-            Alert.alert('Invalid password', 'New password must be at least 6 characters.');
-
-            return;
-
-        }
-
-
-
-        if (newPassword !== confirmPassword) {
-
-            Alert.alert('Password mismatch', 'New password and confirm password do not match.');
-
-            return;
-
-        }
-
-
-
-        const token = await getToken();
-
-
-
-        if (!token) {
-
-            Alert.alert('Session expired', 'Please login again and try changing your password.');
-
-            return;
-
-        }
-
-
-
+        if (passwordBusy.current) return;
+        if (!oldPassword) { Alert.alert('Required', 'Enter your current password.'); return; }
+        if (!PASSWORD_POLICY.test(newPassword)) { Alert.alert('Invalid password', 'Use at least 8 characters, uppercase, lowercase, a number and one of @$!%*?&.'); return; }
+        if (newPassword !== confirmPassword) { Alert.alert('Password mismatch', 'Passwords do not match.'); return; }
+        if (oldPassword === newPassword) { Alert.alert('Invalid password', 'Choose a different password.'); return; }
+        passwordBusy.current = true; setSavingPassword(true);
         try {
-
-            setSavingPassword(true);
-
-
-
-            const response = await fetch(`${API_BASE_URL}/auth/change-password`, {
-
-                method: 'POST',
-
-                headers: {
-
-                    'Content-Type': 'application/json',
-
-                    Authorization: `Bearer ${token}`,
-
-                },
-
-                body: JSON.stringify({
-
-                    old_password: oldPassword,
-
-                    new_password: newPassword,
-
-                }),
-
-            });
-
-
-
-            const data = await response.json().catch(() => ({}));
-
-
-
-            if (!response.ok) {
-
-                throw new Error(data.detail || 'Unable to change password.');
-
-            }
-
-
-
-            setOldPassword('');
-
-            setNewPassword('');
-
-            setConfirmPassword('');
-
-            setModalType(null);
-
-
-
-            Alert.alert(
-
-                'Password Updated',
-
-                'Your password has been changed successfully.'
-
-            );
-
-        } catch (error: any) {
-
-            Alert.alert(
-
-                'Unable to change password',
-
-                error?.message || 'Something went wrong. Please try again.'
-
-            );
-
-        } finally {
-
-            setSavingPassword(false);
-
-        }
-
+            await api.post('/auth/change-password', { old_password: oldPassword, new_password: newPassword });
+            setOldPassword(''); setNewPassword(''); setConfirmPassword(''); setModalType(null);
+            Alert.alert('Password Updated', 'Your password has been changed successfully.');
+        } catch (error) { Alert.alert('Unable to change password', errorMessage(error)); }
+        finally { passwordBusy.current = false; setSavingPassword(false); }
     };
-
-
-
     const selectLanguage = async (value: string) => {
-
-        setLanguage(value);
-
-        await AsyncStorage.setItem(STORAGE_KEYS.language, value);
-
+        try { await AsyncStorage.setItem(STORAGE_KEYS.language, value); setLanguage(value); }
+        catch { Alert.alert('Unable to save language', 'Please try again.'); }
     };
-
-
-
     const selectCountry = async (value: string) => {
-
-        setCountry(value);
-
-        await AsyncStorage.setItem(STORAGE_KEYS.country, value);
-
+        try { await AsyncStorage.setItem(STORAGE_KEYS.country, value); setCountry(value); }
+        catch { Alert.alert('Unable to save country', 'Please try again.'); }
     };
-
-
-
     const resetSettings = () => {
-
-        Alert.alert(
-
-            'Reset Settings',
-
-            'Reset appearance, notification, privacy and language preferences to their defaults?',
-
-            [
-
-                {
-
-                    text: 'Cancel',
-
-                    style: 'cancel',
-
-                },
-
-                {
-
-                    text: 'Reset',
-
-                    style: 'destructive',
-
-                    onPress: async () => {
-
-                        await setDarkMode(false);
-
-                        setNotifications(true);
-
-                        setPrivacyMode(true);
-
-                        setLanguage('English');
-
-                        setCountry('India');
-
-
-
-                        await AsyncStorage.multiSet([
-
-                            [STORAGE_KEYS.darkMode, 'false'],
-
-                            [STORAGE_KEYS.notifications, 'true'],
-
-                            [STORAGE_KEYS.privacyMode, 'true'],
-
-                            [STORAGE_KEYS.language, 'English'],
-
-                            [STORAGE_KEYS.country, 'India'],
-
-                        ]);
-
-
-
-                        const token = await getToken();
-
-
-
-                        if (token && API_BASE_URL) {
-
-                            try {
-
-                                await fetch(`${API_BASE_URL}/settings/preferences`, {
-
-                                    method: 'PUT',
-
-                                    headers: {
-
-                                        'Content-Type': 'application/json',
-
-                                        Authorization: `Bearer ${token}`,
-
-                                    },
-
-                                    body: JSON.stringify({
-
-                                        notifications_enabled: true,
-
-                                        privacy_mode: true,
-
-                                    }),
-
-                                });
-
-                            } catch (error) {
-
-                                console.log('Reset server settings error:', error);
-
-                            }
-
-                        }
-
-
-
-                        Alert.alert('Settings Reset', 'Your settings have been restored to default.');
-
-                    },
-
-                },
-
-            ]
-
-        );
-
+        if (preferenceBusy.current || !preferencesReady) return;
+        Alert.alert('Reset Settings', 'Restore appearance, notification, privacy and language preferences?', [
+            { text: 'Cancel', style: 'cancel' },
+            {
+                text: 'Reset', style: 'destructive', onPress: async () => {
+                    if (preferenceBusy.current) return;
+                    preferenceBusy.current = true; setSavingNotificationPreference(true);
+                    try {
+                        const { data } = await api.put('/settings/preferences', { notifications_enabled: true, privacy_mode: true });
+                        setNotifications(data.notifications_enabled); setPrivacyMode(data.privacy_mode);
+                        await AsyncStorage.multiSet([[STORAGE_KEYS.language, 'English'], [STORAGE_KEYS.country, 'India']]);
+                        setLanguage('English'); setCountry('India'); await setDarkMode(false);
+                        Alert.alert('Settings Reset', 'Default preferences applied.');
+                    } catch (error) { setPreferencesReady(false); Alert.alert('Reset not fully confirmed', errorMessage(error)); }
+                    finally { preferenceBusy.current = false; setSavingNotificationPreference(false); }
+                }
+            },
+        ]);
     };
-
-
-
-    const SettingsCard = ({
-
-        icon,
-
-        title,
-
-        subtitle,
-
-        right,
-
-        onPress,
-
-        danger = false,
-
-    }: {
-
-        icon: any;
-
-        title: string;
-
-        subtitle: string;
-
-        right?: React.ReactNode;
-
-        onPress?: () => void;
-
-        danger?: boolean;
-
-    }) => (
-
-        <TouchableOpacity
-
-            activeOpacity={0.8}
-
-            onPress={onPress}
-
-            disabled={!onPress}
-
-            style={[
-
-                styles.card,
-
-                {
-
-                    backgroundColor: theme.card,
-
-                    borderColor: theme.border,
-
-                },
-
-            ]}
-
-        >
-
-            <View style={styles.cardLeft}>
-
-                <View
-
-                    style={[
-
-                        styles.iconContainer,
-
-                        {
-
-                            backgroundColor: danger
-
-                                ? darkMode
-
-                                    ? '#3b2028'
-
-                                    : '#ffe5ea'
-
-                                : theme.iconBackground,
-
-                        },
-
-                    ]}
-
-                >
-
-                    <Ionicons
-
-                        name={icon}
-
-                        size={22}
-
-                        color={danger ? '#ff4d67' : '#5B4FCE'}
-
-                    />
-
-                </View>
-
-
-
-                <View style={{ flex: 1 }}>
-
-                    <Text
-
-                        style={[
-
-                            styles.cardTitle,
-
-                            {
-
-                                color: danger ? '#ff4d67' : theme.title,
-
-                            },
-
-                        ]}
-
-                    >
-
-                        {title}
-
-                    </Text>
-
-
-
-                    <Text style={[styles.cardSubtitle, { color: theme.subtitle }]}>
-
-                        {subtitle}
-
-                    </Text>
-
-                </View>
-
-            </View>
-
-
-
-            {right}
-
-        </TouchableOpacity>
-
-    );
-
-
-
     if (loadingSettings) {
-
         return (
-
             <View style={[styles.loadingContainer, { backgroundColor: theme.background }]}>
-
-                <ActivityIndicator size="large" color="#5B4FCE" />
-
+                <ActivityIndicator size="large" color={theme.accent} />
                 <Text style={[styles.loadingText, { color: theme.subtitle }]}>
-
                     Loading settings...
-
                 </Text>
-
             </View>
-
         );
-
     }
-
-
-
     return (
-
         <View style={[styles.container, { backgroundColor: theme.background }]}>
-
             <LinearGradient
-
                 colors={['#2B145A', '#5B3DF5']}
-
-                style={styles.header}
-
+                style={[styles.header, { paddingTop: insets.top + 12 }]}
             >
-
                 <TouchableOpacity
-
                     style={styles.backButton}
-
-                    onPress={() => router.back()}
-
+                    accessibilityLabel="Go back"
+                    onPress={() => router.canGoBack() ? router.back() : router.replace('/(tabs)/home')}
                 >
-
                     <Ionicons name="arrow-back" size={26} color="#fff" />
-
                 </TouchableOpacity>
-
-
-
                 <Text style={styles.headerTitle}>Settings</Text>
-
-
-
                 <TouchableOpacity
-
                     style={styles.headerAction}
-
+                    accessibilityLabel="Reset settings"
+                    disabled={!preferencesReady || savingNotificationPreference}
                     onPress={resetSettings}
-
                 >
-
                     <Ionicons name="sparkles-outline" size={24} color="#fff" />
-
                 </TouchableOpacity>
-
             </LinearGradient>
-
-
-
             <ScrollView
-
                 showsVerticalScrollIndicator={false}
-
-                contentContainerStyle={{ paddingBottom: 140 }}
-
+                contentContainerStyle={{ paddingBottom: insets.bottom + 24 }}
             >
-
                 <View style={styles.content}>
-
+                    {!preferencesReady && <TouchableOpacity onPress={() => setLoadAttempt(n => n + 1)} style={[styles.optionRow, { backgroundColor: theme.warningBackground, borderColor: theme.warning }]}><Text style={{ color: theme.warning, flex: 1 }}>Preferences unavailable. Tap to reload.</Text></TouchableOpacity>}
                     <Text style={[styles.sectionTitle, { color: theme.section }]}>
-
                         Appearance
-
                     </Text>
-
-
-
                     <SettingsCard
-
                         icon="moon-outline"
-
                         title="Dark Mode"
-
                         subtitle={
-
                             darkMode
-
                                 ? 'Dark theme is enabled'
-
                                 : 'Switch between dark and light theme'
-
                         }
-
                         right={
-
                             <Switch
-
                                 value={darkMode}
-
+                                accessibilityLabel="Dark Mode"
+                                disabled={savingNotificationPreference}
                                 onValueChange={updateDarkMode}
-
                                 trackColor={{
-
                                     false: '#ccc',
-
                                     true: '#5B4FCE',
-
                                 }}
-
                                 thumbColor="#fff"
-
                             />
-
                         }
-
                     />
-
-
-
                     <Text style={[styles.sectionTitle, { color: theme.section }]}>
-
                         Security
-
                     </Text>
-
-
-
                     <SettingsCard
-
                         icon="lock-closed-outline"
-
                         title="Change Password"
-
                         subtitle="Update your account password"
-
                         right={
-
                             <Ionicons
-
                                 name="chevron-forward"
-
                                 size={22}
-
                                 color={theme.subtitle}
-
                             />
-
                         }
-
                         onPress={() => setModalType('password')}
-
                     />
-
-
-
                     <SettingsCard
-
                         icon="shield-checkmark-outline"
-
                         title="Privacy Mode"
-
                         subtitle={
-
                             privacyMode
-
-                                ? 'Private profile information is protected'
-
+                                ? 'Privacy preference enabled'
                                 : 'Privacy mode is disabled'
-
                         }
-
                         right={
-
                             <Switch
-
                                 value={privacyMode}
-
+                                accessibilityLabel="Privacy Mode"
+                                disabled={!preferencesReady || savingNotificationPreference}
                                 onValueChange={updatePrivacyPreference}
-
                                 trackColor={{
-
                                     false: '#ccc',
-
                                     true: '#5B4FCE',
-
                                 }}
-
                                 thumbColor="#fff"
-
                             />
-
                         }
-
                     />
-
-
-
                     <Text style={[styles.sectionTitle, { color: theme.section }]}>
-
                         Notifications
-
                     </Text>
-
-
-
                     <SettingsCard
-
                         icon="notifications-outline"
-
                         title="Notifications"
-
                         subtitle={
-
                             notifications
-
-                                ? 'Receive updates and announcements'
-
-                                : 'Notifications are turned off'
-
+                                ? 'Notification preference enabled'
+                                : 'Notification preference disabled'
                         }
-
                         right={
-
                             savingNotificationPreference ? (
-
-                                <ActivityIndicator size="small" color="#5B4FCE" />
-
+                                <ActivityIndicator size="small" color={theme.accent} />
                             ) : (
-
                                 <Switch
-
                                     value={notifications}
-
+                                    accessibilityLabel="Notifications"
+                                    disabled={!preferencesReady || savingNotificationPreference}
                                     onValueChange={updateNotificationPreference}
-
                                     trackColor={{
-
                                         false: '#ccc',
-
                                         true: '#5B4FCE',
-
                                     }}
-
                                     thumbColor="#fff"
-
                                 />
-
                             )
-
                         }
-
                     />
-
-
-
                     <Text style={[styles.sectionTitle, { color: theme.section }]}>
-
                         Preferences
-
                     </Text>
-
-
-
                     <SettingsCard
-
                         icon="language-outline"
-
                         title="Language & Country"
-
                         subtitle={`${language} • ${country}`}
-
                         right={
-
                             <Ionicons
-
                                 name="chevron-forward"
-
                                 size={22}
-
                                 color={theme.subtitle}
-
                             />
-
                         }
-
                         onPress={() => setModalType('language')}
-
                     />
-
-
-
                     <Text style={[styles.sectionTitle, { color: theme.section }]}>
-
                         Support
-
                     </Text>
-
-
-
                     <SettingsCard
-
                         icon="call-outline"
-
                         title="Contact Us"
-
                         subtitle="Get help and support"
-
                         right={
-
                             <Ionicons
-
                                 name="chevron-forward"
-
                                 size={22}
-
                                 color={theme.subtitle}
-
                             />
-
                         }
-
                         onPress={handleContact}
-
                     />
-
                     <SettingsCard
                         icon="share-social-outline"
                         title="Socials"
@@ -1312,1313 +476,741 @@ export default function SettingsScreen() {
                         }
                         onPress={() => setModalType('socials')}
                     />
-
                     <SettingsCard
-
                         icon="people-circle-outline"
-
                         title="About Our Band"
-
                         subtitle="Know our legacy, history and organisation"
-
                         right={
-
                             <Ionicons
-
                                 name="chevron-forward"
-
                                 size={22}
-
                                 color={theme.subtitle}
-
                             />
-
                         }
-
                         onPress={() => router.push('/about-band')}
-
                     />
-
-
-
                     <SettingsCard
-
                         icon="information-circle-outline"
-
                         title="App Info"
-
                         subtitle="App version and community details"
-
                         right={
-
                             <Ionicons
-
                                 name="chevron-forward"
-
                                 size={22}
-
                                 color={theme.subtitle}
-
                             />
-
                         }
-
                         onPress={() =>
-
                             Alert.alert(
-
                                 'Vajihi Scout App',
-
-                                'Version 1.0.0\nPremium Band & Community Management App'
-
+                                `Version ${version}\nPremium Band & Community Management App`
                             )
-
                         }
-
                     />
-
-
-
                     <Text style={[styles.sectionTitle, { color: theme.section }]}>
-
                         Account
-
                     </Text>
-
-
-
                     <SettingsCard
-
                         icon="log-out-outline"
-
                         title="Logout"
-
                         subtitle="Sign out from your account"
-
                         danger
-
-                        onPress={handleLogout}
-
+                        onPress={loggingOut ? undefined : handleLogout}
                         right={
-
                             <MaterialIcons
-
                                 name="logout"
-
                                 size={22}
-
-                                color="#ff4d67"
-
+                                color={theme.danger}
                             />
-
                         }
-
                     />
-
                 </View>
-
             </ScrollView>
-
-
-
             <Modal
-
                 visible={modalType === 'password'}
-
                 transparent
-
                 animationType="slide"
-
-                onRequestClose={() => !savingPassword && setModalType(null)}
-
+                onRequestClose={closePassword}
             >
-
                 <KeyboardAvoidingView
-
-                    style={styles.modalOverlay}
-
+                    style={[styles.modalOverlay, { backgroundColor: theme.overlay }]}
                     behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-
                 >
-
                     <View
-
                         style={[
-
                             styles.modalCard,
-
                             {
-
                                 backgroundColor: theme.card,
-
+                                paddingBottom: Math.max(insets.bottom, 16),
                             },
-
                         ]}
-
                     >
-
-                        <View style={styles.modalHeader}>
-
-                            <View>
-
-                                <Text style={[styles.modalTitle, { color: theme.title }]}>
-
-                                    Change Password
-
-                                </Text>
-
-                                <Text style={[styles.modalSubtitle, { color: theme.subtitle }]}>
-
-                                    Keep your account secure
-
-                                </Text>
-
-                            </View>
-
-
-
-                            <TouchableOpacity
-
-                                onPress={() => setModalType(null)}
-
-                                disabled={savingPassword}
-
-                            >
-
-                                <Ionicons
-
-                                    name="close-circle"
-
-                                    size={28}
-
-                                    color={theme.subtitle}
-
-                                />
-
-                            </TouchableOpacity>
-
-                        </View>
-
-
-
-                        <TextInput
-
-                            value={oldPassword}
-
-                            onChangeText={setOldPassword}
-
-                            placeholder="Current password"
-
-                            placeholderTextColor={theme.placeholder}
-
-                            secureTextEntry
-
-                            autoCapitalize="none"
-
-                            style={[
-
-                                styles.input,
-
-                                {
-
-                                    backgroundColor: theme.input,
-
-                                    borderColor: theme.inputBorder,
-
-                                    color: theme.title,
-
-                                },
-
-                            ]}
-
-                        />
-
-
-
-                        <TextInput
-
-                            value={newPassword}
-
-                            onChangeText={setNewPassword}
-
-                            placeholder="New password (minimum 6 characters)"
-
-                            placeholderTextColor={theme.placeholder}
-
-                            secureTextEntry
-
-                            autoCapitalize="none"
-
-                            style={[
-
-                                styles.input,
-
-                                {
-
-                                    backgroundColor: theme.input,
-
-                                    borderColor: theme.inputBorder,
-
-                                    color: theme.title,
-
-                                },
-
-                            ]}
-
-                        />
-
-
-
-                        <TextInput
-
-                            value={confirmPassword}
-
-                            onChangeText={setConfirmPassword}
-
-                            placeholder="Confirm new password"
-
-                            placeholderTextColor={theme.placeholder}
-
-                            secureTextEntry
-
-                            autoCapitalize="none"
-
-                            style={[
-
-                                styles.input,
-
-                                {
-
-                                    backgroundColor: theme.input,
-
-                                    borderColor: theme.inputBorder,
-
-                                    color: theme.title,
-
-                                },
-
-                            ]}
-
-                        />
-
-
-
-                        <TouchableOpacity
-
-                            style={styles.primaryButton}
-
-                            onPress={handleChangePassword}
-
-                            disabled={savingPassword}
-
-                        >
-
-                            {savingPassword ? (
-
-                                <ActivityIndicator color="#fff" />
-
-                            ) : (
-
-                                <Text style={styles.primaryButtonText}>
-
-                                    Update Password
-
-                                </Text>
-
-                            )}
-
-                        </TouchableOpacity>
-
-
-
-                        <TouchableOpacity
-
-                            style={[
-
-                                styles.secondaryButton,
-
-                                { borderColor: theme.inputBorder },
-
-                            ]}
-
-                            onPress={() => setModalType(null)}
-
-                            disabled={savingPassword}
-
-                        >
-
-                            <Text
-
-                                style={[
-
-                                    styles.secondaryButtonText,
-
-                                    { color: theme.title },
-
-                                ]}
-
-                            >
-
-                                Cancel
-
-                            </Text>
-
-                        </TouchableOpacity>
-
-                    </View>
-
-                </KeyboardAvoidingView>
-
-            </Modal>
-
-
-
-            <Modal
-
-                visible={modalType === 'language'}
-
-                transparent
-
-                animationType="slide"
-
-                onRequestClose={() => setModalType(null)}
-
-            >
-
-                <View style={styles.modalOverlay}>
-
-                    <View
-
-                        style={[
-
-                            styles.modalCard,
-
-                            {
-
-                                backgroundColor: theme.card,
-
-                            },
-
-                        ]}
-
-                    >
-
-                        <View style={styles.modalHeader}>
-
-                            <View>
-
-                                <Text style={[styles.modalTitle, { color: theme.title }]}>
-
-                                    Language & Country
-
-                                </Text>
-
-                                <Text style={[styles.modalSubtitle, { color: theme.subtitle }]}>
-
-                                    Choose your preferred settings
-
-                                </Text>
-
-                            </View>
-
-
-
-                            <TouchableOpacity onPress={() => setModalType(null)}>
-
-                                <Ionicons
-
-                                    name="close-circle"
-
-                                    size={28}
-
-                                    color={theme.subtitle}
-
-                                />
-
-                            </TouchableOpacity>
-
-                        </View>
-
-
-
-                        <Text style={[styles.fieldLabel, { color: theme.title }]}>
-
-                            Language
-
-                        </Text>
-
-
-
-                        {['English', 'Hindi', 'Gujarati', 'Urdu'].map((item) => (
-
-                            <TouchableOpacity
-
-                                key={item}
-
-                                style={[
-
-                                    styles.optionRow,
-
-                                    {
-
-                                        backgroundColor:
-
-                                            language === item
-
-                                                ? darkMode
-
-                                                    ? '#2d2650'
-
-                                                    : '#f1edff'
-
-                                                : theme.input,
-
-                                        borderColor:
-
-                                            language === item
-
-                                                ? '#5B4FCE'
-
-                                                : theme.inputBorder,
-
-                                    },
-
-                                ]}
-
-                                onPress={() => selectLanguage(item)}
-
-                            >
-
-                                <Text
-
-                                    style={[
-
-                                        styles.optionText,
-
-                                        {
-
-                                            color: theme.title,
-
-                                        },
-
-                                    ]}
-
+                        <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+                            <View style={styles.modalHeader}>
+                                <View>
+                                    <Text style={[styles.modalTitle, { color: theme.title }]}>
+                                        Change Password
+                                    </Text>
+                                    <Text style={[styles.modalSubtitle, { color: theme.subtitle }]}>
+                                        Keep your account secure
+                                    </Text>
+                                </View>
+                                <TouchableOpacity
+                                    onPress={closePassword}
+                                    disabled={savingPassword}
                                 >
-
-                                    {item}
-
-                                </Text>
-
-
-
-                                {language === item && (
-
                                     <Ionicons
-
-                                        name="checkmark-circle"
-
-                                        size={22}
-
-                                        color="#5B4FCE"
-
+                                        name="close-circle"
+                                        size={28}
+                                        color={theme.subtitle}
                                     />
-
-                                )}
-
-                            </TouchableOpacity>
-
-                        ))}
-
-
-
-                        <Text style={[styles.fieldLabel, { color: theme.title }]}>
-
-                            Country
-
-                        </Text>
-
-
-
-                        {['India'].map((item) => (
-
-                            <TouchableOpacity
-
-                                key={item}
-
+                                </TouchableOpacity>
+                            </View>
+                            <TextInput
+                                value={oldPassword}
+                                onChangeText={setOldPassword}
+                                placeholder="Current password"
+                                placeholderTextColor={theme.placeholder}
+                                editable={!savingPassword}
+                                secureTextEntry
+                                autoCapitalize="none"
                                 style={[
-
-                                    styles.optionRow,
-
+                                    styles.input,
                                     {
-
                                         backgroundColor: theme.input,
-
                                         borderColor: theme.inputBorder,
-
+                                        color: theme.title,
                                     },
-
                                 ]}
-
-                                onPress={() => selectCountry(item)}
-
-                            >
-
-                                <Text style={[styles.optionText, { color: theme.title }]}>
-
-                                    🇮🇳 {item}
-
-                                </Text>
-
-
-
-                                {country === item && (
-
-                                    <Ionicons
-
-                                        name="checkmark-circle"
-
-                                        size={22}
-
-                                        color="#5B4FCE"
-
-                                    />
-
-                                )}
-
-                            </TouchableOpacity>
-
-                        ))}
-
-
-
-                        <View
-
-                            style={[
-
-                                styles.infoBox,
-
-                                {
-
-                                    backgroundColor: darkMode ? '#20202d' : '#f7f5ff',
-
-                                },
-
-                            ]}
-
-                        >
-
-                            <Ionicons
-
-                                name="information-circle-outline"
-
-                                size={19}
-
-                                color="#5B4FCE"
-
                             />
-
-                            <Text style={[styles.infoText, { color: theme.subtitle }]}>
-
-                                Your selection is saved for your account on this device.
-
-                            </Text>
-
-                        </View>
-
-
-
-                        <TouchableOpacity
-
-                            style={styles.primaryButton}
-
-                            onPress={() => setModalType(null)}
-
-                        >
-
-                            <Text style={styles.primaryButtonText}>Done</Text>
-
-                        </TouchableOpacity>
-
+                            <TextInput
+                                value={newPassword}
+                                onChangeText={setNewPassword}
+                                placeholder="New password (minimum 8 characters)"
+                                placeholderTextColor={theme.placeholder}
+                                editable={!savingPassword}
+                                secureTextEntry
+                                autoCapitalize="none"
+                                style={[
+                                    styles.input,
+                                    {
+                                        backgroundColor: theme.input,
+                                        borderColor: theme.inputBorder,
+                                        color: theme.title,
+                                    },
+                                ]}
+                            />
+                            <TextInput
+                                value={confirmPassword}
+                                onChangeText={setConfirmPassword}
+                                placeholder="Confirm new password"
+                                placeholderTextColor={theme.placeholder}
+                                editable={!savingPassword}
+                                secureTextEntry
+                                autoCapitalize="none"
+                                style={[
+                                    styles.input,
+                                    {
+                                        backgroundColor: theme.input,
+                                        borderColor: theme.inputBorder,
+                                        color: theme.title,
+                                    },
+                                ]}
+                            />
+                            <TouchableOpacity
+                                style={styles.primaryButton}
+                                onPress={handleChangePassword}
+                                disabled={savingPassword}
+                            >
+                                {savingPassword ? (
+                                    <ActivityIndicator color="#fff" />
+                                ) : (
+                                    <Text style={styles.primaryButtonText}>
+                                        Update Password
+                                    </Text>
+                                )}
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                                style={[
+                                    styles.secondaryButton,
+                                    { borderColor: theme.inputBorder },
+                                ]}
+                                onPress={closePassword}
+                                disabled={savingPassword}
+                            >
+                                <Text
+                                    style={[
+                                        styles.secondaryButtonText,
+                                        { color: theme.title },
+                                    ]}
+                                >
+                                    Cancel
+                                </Text>
+                            </TouchableOpacity>
+                        </ScrollView>
                     </View>
-
-                </View>
-
+                </KeyboardAvoidingView>
             </Modal>
-
+            <Modal
+                visible={modalType === 'language'}
+                transparent
+                animationType="slide"
+                onRequestClose={() => setModalType(null)}
+            >
+                <View style={[styles.modalOverlay, { backgroundColor: theme.overlay }]}>
+                    <View
+                        style={[
+                            styles.modalCard,
+                            {
+                                backgroundColor: theme.card,
+                                paddingBottom: Math.max(insets.bottom, 16),
+                            },
+                        ]}
+                    >
+                        <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+                            <View style={styles.modalHeader}>
+                                <View>
+                                    <Text style={[styles.modalTitle, { color: theme.title }]}>
+                                        Language & Country
+                                    </Text>
+                                    <Text style={[styles.modalSubtitle, { color: theme.subtitle }]}>
+                                        Choose your preferred settings
+                                    </Text>
+                                </View>
+                                <TouchableOpacity onPress={() => setModalType(null)}>
+                                    <Ionicons
+                                        name="close-circle"
+                                        size={28}
+                                        color={theme.subtitle}
+                                    />
+                                </TouchableOpacity>
+                            </View>
+                            <Text style={[styles.fieldLabel, { color: theme.title }]}>
+                                Language
+                            </Text>
+                            {['English', 'Hindi', 'Gujarati', 'Urdu'].map((item) => (
+                                <TouchableOpacity
+                                    key={item}
+                                    style={[
+                                        styles.optionRow,
+                                        {
+                                            backgroundColor:
+                                                language === item
+                                                    ? darkMode
+                                                        ? '#2d2650'
+                                                        : '#f1edff'
+                                                    : theme.input,
+                                            borderColor:
+                                                language === item
+                                                    ? theme.accent
+                                                    : theme.inputBorder,
+                                        },
+                                    ]}
+                                    onPress={() => selectLanguage(item)}
+                                >
+                                    <Text
+                                        style={[
+                                            styles.optionText,
+                                            {
+                                                color: theme.title,
+                                            },
+                                        ]}
+                                    >
+                                        {item}
+                                    </Text>
+                                    {language === item && (
+                                        <Ionicons
+                                            name="checkmark-circle"
+                                            size={22}
+                                            color={theme.accent}
+                                        />
+                                    )}
+                                </TouchableOpacity>
+                            ))}
+                            <Text style={[styles.fieldLabel, { color: theme.title }]}>
+                                Country
+                            </Text>
+                            {['India'].map((item) => (
+                                <TouchableOpacity
+                                    key={item}
+                                    style={[
+                                        styles.optionRow,
+                                        {
+                                            backgroundColor: theme.input,
+                                            borderColor: theme.inputBorder,
+                                        },
+                                    ]}
+                                    onPress={() => selectCountry(item)}
+                                >
+                                    <Text style={[styles.optionText, { color: theme.title }]}>
+                                        🇮🇳 {item}
+                                    </Text>
+                                    {country === item && (
+                                        <Ionicons
+                                            name="checkmark-circle"
+                                            size={22}
+                                            color={theme.accent}
+                                        />
+                                    )}
+                                </TouchableOpacity>
+                            ))}
+                            <View
+                                style={[
+                                    styles.infoBox,
+                                    {
+                                        backgroundColor: darkMode ? '#20202d' : '#f7f5ff',
+                                    },
+                                ]}
+                            >
+                                <Ionicons
+                                    name="information-circle-outline"
+                                    size={19}
+                                    color={theme.accent}
+                                />
+                                <Text style={[styles.infoText, { color: theme.subtitle }]}>
+                                    Saved on this device. App translation is not implemented yet.
+                                </Text>
+                            </View>
+                            <TouchableOpacity
+                                style={styles.primaryButton}
+                                onPress={() => setModalType(null)}
+                            >
+                                <Text style={styles.primaryButtonText}>Done</Text>
+                            </TouchableOpacity>
+                        </ScrollView>
+                    </View>
+                </View>
+            </Modal>
             <Modal
                 visible={modalType === 'socials'}
                 transparent
                 animationType="slide"
                 onRequestClose={() => setModalType(null)}
             >
-                <View style={styles.modalOverlay}>
+                <View style={[styles.modalOverlay, { backgroundColor: theme.overlay }]}>
                     <View
                         style={[
                             styles.modalCard,
                             {
                                 backgroundColor: theme.card,
+                                paddingBottom: Math.max(insets.bottom, 16),
                             },
                         ]}
                     >
-                        <View style={styles.modalHeader}>
-                            <View>
-                                <Text
-                                    style={[
-                                        styles.modalTitle,
-                                        { color: theme.title },
-                                    ]}
+                        <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+                            <View style={styles.modalHeader}>
+                                <View>
+                                    <Text
+                                        style={[
+                                            styles.modalTitle,
+                                            { color: theme.title },
+                                        ]}
+                                    >
+                                        Socials
+                                    </Text>
+                                    <Text
+                                        style={[
+                                            styles.modalSubtitle,
+                                            { color: theme.subtitle },
+                                        ]}
+                                    >
+                                        Follow and connect with Vajihi Scout Mumbra
+                                    </Text>
+                                </View>
+                                <TouchableOpacity
+                                    onPress={() => setModalType(null)}
                                 >
-                                    Socials
-                                </Text>
-
-                                <Text
-                                    style={[
-                                        styles.modalSubtitle,
-                                        { color: theme.subtitle },
-                                    ]}
-                                >
-                                    Follow and connect with Vajihi Scout Mumbra
-                                </Text>
+                                    <Ionicons
+                                        name="close-circle"
+                                        size={28}
+                                        color={theme.subtitle}
+                                    />
+                                </TouchableOpacity>
                             </View>
-
+                            {/* Instagram */}
                             <TouchableOpacity
+                                activeOpacity={0.8}
+                                disabled={!socials.instagram_link}
+                                onPress={() => {
+                                    if (socials.instagram_link) {
+                                        void openSocial(socials.instagram_link);
+                                    }
+                                }}
+                                style={[
+                                    styles.socialRow,
+                                    {
+                                        backgroundColor: theme.input,
+                                        borderColor: theme.inputBorder,
+                                    },
+                                ]}
+                            >
+                                <View
+                                    style={[
+                                        styles.socialIcon,
+                                        { backgroundColor: '#FDE7F3' },
+                                    ]}
+                                >
+                                    <Ionicons
+                                        name="logo-instagram"
+                                        size={25}
+                                        color="#E1306C"
+                                    />
+                                </View>
+                                <View style={styles.socialInfo}>
+                                    <Text
+                                        style={[
+                                            styles.socialTitle,
+                                            { color: theme.title },
+                                        ]}
+                                    >
+                                        Instagram
+                                    </Text>
+                                    <Text
+                                        style={[
+                                            styles.socialId,
+                                            { color: theme.subtitle },
+                                        ]}
+                                    >
+                                        {socials.instagram_id || 'Not added'}
+                                    </Text>
+                                    {socials.instagram_link ? (
+                                        <Text
+                                            numberOfLines={1}
+                                            style={[
+                                                styles.socialLink,
+                                                { color: theme.accent },
+                                            ]}
+                                        >
+                                            {socials.instagram_link}
+                                        </Text>
+                                    ) : null}
+                                </View>
+                                {socials.instagram_link ? (
+                                    <Ionicons
+                                        name="open-outline"
+                                        size={20}
+                                        color={theme.accent}
+                                    />
+                                ) : null}
+                            </TouchableOpacity>
+                            {/* WhatsApp */}
+                            <TouchableOpacity
+                                activeOpacity={0.8}
+                                disabled={!socials.whatsapp_link}
+                                onPress={() => {
+                                    if (socials.whatsapp_link) {
+                                        void openSocial(socials.whatsapp_link);
+                                    }
+                                }}
+                                style={[
+                                    styles.socialRow,
+                                    {
+                                        backgroundColor: theme.input,
+                                        borderColor: theme.inputBorder,
+                                    },
+                                ]}
+                            >
+                                <View
+                                    style={[
+                                        styles.socialIcon,
+                                        { backgroundColor: '#E4F8EA' },
+                                    ]}
+                                >
+                                    <Ionicons
+                                        name="logo-whatsapp"
+                                        size={25}
+                                        color="#25D366"
+                                    />
+                                </View>
+                                <View style={styles.socialInfo}>
+                                    <Text
+                                        style={[
+                                            styles.socialTitle,
+                                            { color: theme.title },
+                                        ]}
+                                    >
+                                        WhatsApp
+                                    </Text>
+                                    <Text
+                                        style={[
+                                            styles.socialId,
+                                            { color: theme.subtitle },
+                                        ]}
+                                    >
+                                        {socials.whatsapp_number || 'Not added'}
+                                    </Text>
+                                    {socials.whatsapp_link ? (
+                                        <Text
+                                            numberOfLines={1}
+                                            style={[
+                                                styles.socialLink,
+                                                { color: theme.accent },
+                                            ]}
+                                        >
+                                            {socials.whatsapp_link}
+                                        </Text>
+                                    ) : null}
+                                </View>
+                                {socials.whatsapp_link ? (
+                                    <Ionicons
+                                        name="open-outline"
+                                        size={20}
+                                        color={theme.accent}
+                                    />
+                                ) : null}
+                            </TouchableOpacity>
+                            {/* YouTube */}
+                            <TouchableOpacity
+                                activeOpacity={0.8}
+                                disabled={!socials.youtube_link}
+                                onPress={() => {
+                                    if (socials.youtube_link) {
+                                        void openSocial(socials.youtube_link);
+                                    }
+                                }}
+                                style={[
+                                    styles.socialRow,
+                                    {
+                                        backgroundColor: theme.input,
+                                        borderColor: theme.inputBorder,
+                                    },
+                                ]}
+                            >
+                                <View
+                                    style={[
+                                        styles.socialIcon,
+                                        { backgroundColor: '#FFE7E7' },
+                                    ]}
+                                >
+                                    <Ionicons
+                                        name="logo-youtube"
+                                        size={25}
+                                        color="#FF0000"
+                                    />
+                                </View>
+                                <View style={styles.socialInfo}>
+                                    <Text
+                                        style={[
+                                            styles.socialTitle,
+                                            { color: theme.title },
+                                        ]}
+                                    >
+                                        YouTube
+                                    </Text>
+                                    <Text
+                                        style={[
+                                            styles.socialId,
+                                            { color: theme.subtitle },
+                                        ]}
+                                    >
+                                        {socials.youtube_id || 'Not added'}
+                                    </Text>
+                                    {socials.youtube_link ? (
+                                        <Text
+                                            numberOfLines={1}
+                                            style={[
+                                                styles.socialLink,
+                                                { color: theme.accent },
+                                            ]}
+                                        >
+                                            {socials.youtube_link}
+                                        </Text>
+                                    ) : null}
+                                </View>
+                                {socials.youtube_link ? (
+                                    <Ionicons
+                                        name="open-outline"
+                                        size={20}
+                                        color={theme.accent}
+                                    />
+                                ) : null}
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                                style={styles.primaryButton}
                                 onPress={() => setModalType(null)}
                             >
-                                <Ionicons
-                                    name="close-circle"
-                                    size={28}
-                                    color={theme.subtitle}
-                                />
+                                <Text style={styles.primaryButtonText}>
+                                    Done
+                                </Text>
                             </TouchableOpacity>
-                        </View>
-
-                        {/* Instagram */}
-                        <TouchableOpacity
-                            activeOpacity={0.8}
-                            disabled={!socials.instagram_link}
-                            onPress={() => {
-                                if (socials.instagram_link) {
-                                    Linking.openURL(socials.instagram_link);
-                                }
-                            }}
-                            style={[
-                                styles.socialRow,
-                                {
-                                    backgroundColor: theme.input,
-                                    borderColor: theme.inputBorder,
-                                },
-                            ]}
-                        >
-                            <View
-                                style={[
-                                    styles.socialIcon,
-                                    { backgroundColor: '#FDE7F3' },
-                                ]}
-                            >
-                                <Ionicons
-                                    name="logo-instagram"
-                                    size={25}
-                                    color="#E1306C"
-                                />
-                            </View>
-
-                            <View style={styles.socialInfo}>
-                                <Text
-                                    style={[
-                                        styles.socialTitle,
-                                        { color: theme.title },
-                                    ]}
-                                >
-                                    Instagram
-                                </Text>
-
-                                <Text
-                                    style={[
-                                        styles.socialId,
-                                        { color: theme.subtitle },
-                                    ]}
-                                >
-                                    {socials.instagram_id || 'Not added'}
-                                </Text>
-
-                                {socials.instagram_link ? (
-                                    <Text
-                                        numberOfLines={1}
-                                        style={[
-                                            styles.socialLink,
-                                            { color: '#5B4FCE' },
-                                        ]}
-                                    >
-                                        {socials.instagram_link}
-                                    </Text>
-                                ) : null}
-                            </View>
-
-                            {socials.instagram_link ? (
-                                <Ionicons
-                                    name="open-outline"
-                                    size={20}
-                                    color="#5B4FCE"
-                                />
-                            ) : null}
-                        </TouchableOpacity>
-
-                        {/* WhatsApp */}
-                        <TouchableOpacity
-                            activeOpacity={0.8}
-                            disabled={!socials.whatsapp_link}
-                            onPress={() => {
-                                if (socials.whatsapp_link) {
-                                    Linking.openURL(socials.whatsapp_link);
-                                }
-                            }}
-                            style={[
-                                styles.socialRow,
-                                {
-                                    backgroundColor: theme.input,
-                                    borderColor: theme.inputBorder,
-                                },
-                            ]}
-                        >
-                            <View
-                                style={[
-                                    styles.socialIcon,
-                                    { backgroundColor: '#E4F8EA' },
-                                ]}
-                            >
-                                <Ionicons
-                                    name="logo-whatsapp"
-                                    size={25}
-                                    color="#25D366"
-                                />
-                            </View>
-
-                            <View style={styles.socialInfo}>
-                                <Text
-                                    style={[
-                                        styles.socialTitle,
-                                        { color: theme.title },
-                                    ]}
-                                >
-                                    WhatsApp
-                                </Text>
-
-                                <Text
-                                    style={[
-                                        styles.socialId,
-                                        { color: theme.subtitle },
-                                    ]}
-                                >
-                                    {socials.whatsapp_number || 'Not added'}
-                                </Text>
-
-                                {socials.whatsapp_link ? (
-                                    <Text
-                                        numberOfLines={1}
-                                        style={[
-                                            styles.socialLink,
-                                            { color: '#5B4FCE' },
-                                        ]}
-                                    >
-                                        {socials.whatsapp_link}
-                                    </Text>
-                                ) : null}
-                            </View>
-
-                            {socials.whatsapp_link ? (
-                                <Ionicons
-                                    name="open-outline"
-                                    size={20}
-                                    color="#5B4FCE"
-                                />
-                            ) : null}
-                        </TouchableOpacity>
-
-                        {/* YouTube */}
-                        <TouchableOpacity
-                            activeOpacity={0.8}
-                            disabled={!socials.youtube_link}
-                            onPress={() => {
-                                if (socials.youtube_link) {
-                                    Linking.openURL(socials.youtube_link);
-                                }
-                            }}
-                            style={[
-                                styles.socialRow,
-                                {
-                                    backgroundColor: theme.input,
-                                    borderColor: theme.inputBorder,
-                                },
-                            ]}
-                        >
-                            <View
-                                style={[
-                                    styles.socialIcon,
-                                    { backgroundColor: '#FFE7E7' },
-                                ]}
-                            >
-                                <Ionicons
-                                    name="logo-youtube"
-                                    size={25}
-                                    color="#FF0000"
-                                />
-                            </View>
-
-                            <View style={styles.socialInfo}>
-                                <Text
-                                    style={[
-                                        styles.socialTitle,
-                                        { color: theme.title },
-                                    ]}
-                                >
-                                    YouTube
-                                </Text>
-
-                                <Text
-                                    style={[
-                                        styles.socialId,
-                                        { color: theme.subtitle },
-                                    ]}
-                                >
-                                    {socials.youtube_id || 'Not added'}
-                                </Text>
-
-                                {socials.youtube_link ? (
-                                    <Text
-                                        numberOfLines={1}
-                                        style={[
-                                            styles.socialLink,
-                                            { color: '#5B4FCE' },
-                                        ]}
-                                    >
-                                        {socials.youtube_link}
-                                    </Text>
-                                ) : null}
-                            </View>
-
-                            {socials.youtube_link ? (
-                                <Ionicons
-                                    name="open-outline"
-                                    size={20}
-                                    color="#5B4FCE"
-                                />
-                            ) : null}
-                        </TouchableOpacity>
-
-                        <TouchableOpacity
-                            style={styles.primaryButton}
-                            onPress={() => setModalType(null)}
-                        >
-                            <Text style={styles.primaryButtonText}>
-                                Done
-                            </Text>
-                        </TouchableOpacity>
+                        </ScrollView>
                     </View>
                 </View>
             </Modal>
-
         </View>
-
     );
-
 }
-
-
-
 const styles = StyleSheet.create({
-
     container: {
-
         flex: 1,
-
     },
-
-
-
     loadingContainer: {
-
         flex: 1,
-
         justifyContent: 'center',
-
         alignItems: 'center',
-
     },
-
-
-
     loadingText: {
-
         marginTop: hp(1.5),
-
         fontSize: rf(14),
-
     },
-
-
-
     header: {
-
         paddingTop: hp(8),
-
         paddingBottom: hp(4),
-
         paddingHorizontal: wp(5),
-
         flexDirection: 'row',
-
         justifyContent: 'space-between',
-
         alignItems: 'center',
-
         borderBottomLeftRadius: wp(8),
-
         borderBottomRightRadius: wp(8),
-
     },
-
-
-
     backButton: {
-
-        width: wp(11),
-
-        height: wp(11),
-
+        width: Math.max(48, wp(11)),
+        height: Math.max(48, wp(11)),
         borderRadius: wp(5.5),
-
         backgroundColor: 'rgba(255,255,255,0.18)',
-
         justifyContent: 'center',
-
         alignItems: 'center',
-
     },
-
-
-
     headerAction: {
-
-        width: wp(11),
-
-        height: wp(11),
-
+        width: Math.max(48, wp(11)),
+        height: Math.max(48, wp(11)),
         borderRadius: wp(5.5),
-
         backgroundColor: 'rgba(255,255,255,0.18)',
-
         justifyContent: 'center',
-
         alignItems: 'center',
-
     },
-
-
-
     headerTitle: {
-
         fontSize: rf(26),
-
         fontWeight: '800',
-
         color: '#fff',
-
     },
-
-
-
     content: {
-
         padding: wp(5),
-
     },
-
-
-
     sectionTitle: {
-
         fontSize: rf(18),
-
         fontWeight: '700',
-
         marginBottom: hp(1.5),
-
         marginTop: hp(1),
-
     },
-
-
-
     card: {
-
         borderRadius: wp(7),
-
         borderWidth: 1,
-
         padding: wp(5),
-
         marginBottom: hp(2),
-
         flexDirection: 'row',
-
         justifyContent: 'space-between',
-
         alignItems: 'center',
-
         shadowColor: '#000',
-
         shadowOffset: {
-
             width: 0,
-
             height: 3,
-
         },
-
         shadowOpacity: 0.08,
-
         shadowRadius: 8,
-
         elevation: 4,
-
     },
-
-
-
     cardLeft: {
-
         flexDirection: 'row',
-
         alignItems: 'center',
-
         flex: 1,
-
     },
-
-
-
     iconContainer: {
-
         width: wp(13),
-
         height: wp(13),
-
         borderRadius: wp(4),
-
         justifyContent: 'center',
-
         alignItems: 'center',
-
         marginRight: wp(4),
-
     },
-
-
-
     cardTitle: {
-
         fontSize: rf(15),
-
         fontWeight: '700',
-
     },
-
-
-
     cardSubtitle: {
-
         marginTop: hp(0.5),
-
         fontSize: rf(12),
-
         flexShrink: 1,
-
     },
-
-
-
     modalOverlay: {
-
         flex: 1,
-
         backgroundColor: 'rgba(0,0,0,0.55)',
-
         justifyContent: 'flex-end',
-
     },
-
-
-
     modalCard: {
-
         width: '100%',
-
         borderTopLeftRadius: wp(7),
-
         borderTopRightRadius: wp(7),
-
         padding: wp(5),
-
         maxHeight: '92%',
-
     },
-
-
-
     modalHeader: {
-
         flexDirection: 'row',
-
         justifyContent: 'space-between',
-
         alignItems: 'flex-start',
-
         marginBottom: hp(2.5),
-
     },
-
-
-
     modalTitle: {
-
         fontSize: rf(21),
-
         fontWeight: '800',
-
     },
-
-
-
     modalSubtitle: {
-
         marginTop: hp(0.5),
-
         fontSize: rf(12),
-
     },
-
-
-
     input: {
-
-        minHeight: hp(6.5),
-
+        minHeight: Math.max(48, hp(6.5)),
         borderWidth: 1,
-
         borderRadius: wp(4),
-
         paddingHorizontal: wp(4),
-
         fontSize: rf(14),
-
         marginBottom: hp(1.5),
-
     },
-
-
-
     primaryButton: {
-
-        minHeight: hp(6.5),
-
+        minHeight: Math.max(48, hp(6.5)),
         borderRadius: wp(4),
-
         backgroundColor: '#5B4FCE',
-
         justifyContent: 'center',
-
         alignItems: 'center',
-
         marginTop: hp(1),
-
     },
-
-
-
     primaryButtonText: {
-
         color: '#fff',
-
         fontSize: rf(15),
-
         fontWeight: '800',
-
     },
-
-
-
     secondaryButton: {
-
-        minHeight: hp(6.5),
-
+        minHeight: Math.max(48, hp(6.5)),
         borderRadius: wp(4),
-
         borderWidth: 1,
-
         justifyContent: 'center',
-
         alignItems: 'center',
-
         marginTop: hp(1.2),
-
     },
-
-
-
     secondaryButtonText: {
-
         fontSize: rf(15),
-
         fontWeight: '700',
-
     },
-
-
-
     fieldLabel: {
-
         fontSize: rf(14),
-
         fontWeight: '700',
-
         marginBottom: hp(1),
-
         marginTop: hp(0.5),
-
     },
-
-
-
     optionRow: {
-
-        minHeight: hp(6),
-
+        minHeight: Math.max(48, hp(6)),
         borderWidth: 1,
-
         borderRadius: wp(4),
-
         paddingHorizontal: wp(4),
-
         flexDirection: 'row',
-
         alignItems: 'center',
-
         justifyContent: 'space-between',
-
         marginBottom: hp(1),
-
     },
-
-
-
     optionText: {
-
         fontSize: rf(14),
-
         fontWeight: '600',
-
     },
-
     socialRow: {
         flexDirection: 'row',
         alignItems: 'center',
@@ -2627,7 +1219,6 @@ const styles = StyleSheet.create({
         padding: wp(3.2),
         marginBottom: hp(1.5),
     },
-
     socialIcon: {
         width: wp(13),
         height: wp(13),
@@ -2636,53 +1227,33 @@ const styles = StyleSheet.create({
         alignItems: 'center',
         marginRight: wp(3.5),
     },
-
     socialInfo: {
         flex: 1,
         minWidth: 0,
     },
-
     socialTitle: {
         fontSize: rf(15),
         fontWeight: '800',
     },
-
     socialId: {
         fontSize: rf(13),
         marginTop: hp(0.3),
     },
-
     socialLink: {
-        fontSize: rf(10.5),
+        fontSize: rf(12),
         marginTop: hp(0.3),
     },
-
     infoBox: {
-
         flexDirection: 'row',
-
         alignItems: 'center',
-
         gap: wp(2),
-
         padding: wp(3.5),
-
         borderRadius: wp(4),
-
         marginTop: hp(1),
-
     },
-
-
-
     infoText: {
-
         flex: 1,
-
         fontSize: rf(12),
-
         lineHeight: rf(18),
-
     },
-
-}) as any;
+});

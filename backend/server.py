@@ -24,6 +24,9 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 from typing import List, Optional
 import uuid
+import hashlib
+import json
+from pymongo.errors import DuplicateKeyError
 from datetime import datetime, timezone, timedelta
 import bcrypt
 import requests
@@ -456,6 +459,7 @@ class BulkAttendanceItem(BaseModel):
 
 
 class BulkAttendanceRequest(BaseModel):
+    submission_id: Optional[str] = None
     attendance_type: str
     event_name: Optional[str] = None
     date: str
@@ -1666,14 +1670,40 @@ async def delete_about_content(
 
 
 # ============= ATTENDANCE ENDPOINTS =============
+def validate_attendance_input(kind, date, event, records, id_field):
+    if kind not in ("practice", "khidmat", "duties"):
+        raise HTTPException(422, "Invalid attendance type")
+    try:
+        if datetime.strptime(date, "%Y-%m-%d").date().isoformat() != date:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise HTTPException(422, "Invalid attendance date")
+    if event is not None and (not event.strip() or len(event) > 200):
+        raise HTTPException(422, "Invalid event name")
+    validate_attendance_items(records, id_field)
+
+
+def validate_attendance_items(records, id_field):
+    ids = [getattr(r, id_field) for r in records]
+    if not ids or len(ids) > 999 or len(set(ids)) != len(ids):
+        raise HTTPException(422, "Empty, oversized or duplicate attendance records")
+    if any(not i.strip() or len(i) > 200 for i in ids) or any(r.status not in ("present", "absent") for r in records):
+        raise HTTPException(422, "Invalid attendance record")
+    return ids
+
+
 @api_router.post("/attendance")
 async def mark_attendance(
     attendance: MarkAttendanceRequest, current_user: User = Depends(get_current_user)
 ):
     """Mark attendance (single member)"""
     await require_permission("attendance", current_user)
+    validate_attendance_input(attendance.attendance_type, attendance.date, attendance.event_name, [attendance], "user_id")
+    if not await db.users.find_one({"user_id": attendance.user_id, "role": {"$ne": "admin"}}):
+        raise HTTPException(422, "Invalid member")
     existing = await db.attendance.find_one(
         {
+            "session_id": None,
             "user_id": attendance.user_id,
             "attendance_type": attendance.attendance_type,
             "event_name": attendance.event_name,
@@ -1704,49 +1734,50 @@ async def mark_bulk_attendance(
     data: BulkAttendanceRequest,
     current_user: User = Depends(get_current_user),
 ):
-    """Create a new attendance session and save all member attendance"""
     await require_permission("attendance", current_user)
-    # Create a NEW attendance session every time
-    session = AttendanceSession(
-        attendance_type=data.attendance_type,
-        event_name=data.event_name,
-        date=data.date,
-        created_by=current_user.user_id,
-    )
-    await db.attendance_sessions.insert_one(session.dict())
-    saved = 0
-    for record in data.records:
-        attendance = AttendanceRecord(
-            session_id=session.session_id,
-            user_id=record.user_id,
-            attendance_type=data.attendance_type,
-            event_name=data.event_name,
-            date=data.date,
-            status=record.status,
-            marked_by=current_user.user_id,
-        )
-        await db.attendance.insert_one(attendance.dict())
-        # Save notification
-        notification = NotificationRecord(
-            user_id=record.user_id,
-            title="Attendance Updated",
-            message=f"Your {data.attendance_type} attendance for {data.date} marked {record.status}",
-        )
-        await db.notifications.insert_one(notification.dict())
-        # Send push notification
-        user = await db.users.find_one({"user_id": record.user_id})
-        if user and user.get("expo_push_token"):
-            await send_push_notification(
-                user["expo_push_token"],
-                "Attendance Updated",
-                f"Your {data.attendance_type} attendance for {data.date} marked {record.status}",
-            )
-        saved += 1
-    return {
-        "message": "Attendance saved successfully",
-        "session_id": session.session_id,
-        "saved_count": saved,
-    }
+    validate_attendance_input(data.attendance_type, data.date, data.event_name, data.records, "user_id")
+    if not data.event_name or not data.event_name.strip():
+        raise HTTPException(422, "Event name required")
+    if data.submission_id is not None and (not data.submission_id.strip() or len(data.submission_id) > 128):
+        raise HTTPException(422, "Invalid submission ID")
+    actor = current_user.user_id
+    key = hashlib.sha256(json.dumps([actor, data.submission_id or uuid.uuid4().hex]).encode()).hexdigest()
+    fingerprint = hashlib.sha256(json.dumps([data.attendance_type, data.date, data.event_name, sorted((r.user_id, r.status) for r in data.records)], ensure_ascii=False).encode()).hexdigest()
+    session = AttendanceSession(attendance_type=data.attendance_type, event_name=data.event_name, date=data.date, created_by=actor)
+    result = {"message": "Attendance saved successfully", "session_id": session.session_id, "saved_count": len(data.records)}
+    ids = [r.user_id for r in data.records]
+    async def save(tx):
+        previous = await db.attendance_requests.find_one({"_id": key}, session=tx)
+        if previous:
+            if previous["fingerprint"] != fingerprint:
+                raise HTTPException(409, "Submission ID already used with different data")
+            return previous["result"], False
+        users = await db.users.find({"user_id": {"$in": ids}, "role": {"$ne": "admin"}}, session=tx).to_list(None)
+        if {u["user_id"] for u in users} != set(ids) or len(users) != len(ids):
+            raise HTTPException(422, "Invalid member roster")
+        await db.attendance_requests.insert_one({"_id": key, "fingerprint": fingerprint, "result": result, "created_at": datetime.now(timezone.utc)}, session=tx)
+        await db.attendance_sessions.insert_one(session.dict(), session=tx)
+        rows = [AttendanceRecord(session_id=session.session_id, user_id=r.user_id, attendance_type=data.attendance_type, event_name=data.event_name, date=data.date, status=r.status, marked_by=actor).dict() for r in data.records]
+        await db.attendance.insert_many(rows, session=tx)
+        await db.notifications.insert_many([NotificationRecord(user_id=r.user_id, title="Attendance Updated", message=f"Your {data.attendance_type} attendance for {data.date} marked {r.status}").dict() for r in data.records], session=tx)
+        return result, True
+    try:
+        async with await client.start_session() as tx:
+            response, created = await tx.with_transaction(save)
+    except DuplicateKeyError:
+        previous = await db.attendance_requests.find_one({"_id": key})
+        if not previous or previous["fingerprint"] != fingerprint:
+            raise HTTPException(409, "Conflicting attendance submission")
+        response, created = previous["result"], False
+    if created:
+        for record in data.records:
+            try:
+                user = await db.users.find_one({"user_id": record.user_id})
+                if user and user.get("expo_push_token"):
+                    await send_push_notification(user["expo_push_token"], "Attendance Updated", f"Your {data.attendance_type} attendance for {data.date} marked {record.status}")
+            except Exception:
+                logger.warning("Attendance push notification failed")
+    return response
 
 
 @api_router.get("/notifications/my")
@@ -1820,7 +1851,7 @@ async def get_my_attendance(
     query = {"user_id": current_user.user_id, "attendance_type": attendance_type}
     if month:
         query["date"] = {"$regex": f"^{month}"}
-    records = await db.attendance.find(query, {"_id": 0}).to_list(1000)
+    records = await db.attendance.find(query, {"_id": 0}).to_list(None)
     total = len(records)
     present = len([r for r in records if r["status"] == "present"])
     absent = len([r for r in records if r["status"] == "absent"])
@@ -1852,7 +1883,7 @@ async def get_my_attendance_history(
             },
         )
         .sort("date", -1)
-        .to_list(5000)
+        .to_list(None)
     )
     result = []
     for record in records:
@@ -1880,7 +1911,7 @@ async def get_my_attendance_stats(
             "attendance_type": attendance_type,
         },
         {"_id": 0},
-    ).to_list(5000)
+    ).to_list(None)
     present = len([r for r in records if r["status"] == "present"])
     absent = len([r for r in records if r["status"] == "absent"])
     total = present + absent
@@ -1905,7 +1936,7 @@ async def get_user_attendance(
     query = {"user_id": user_id, "attendance_type": attendance_type}
     if month:
         query["date"] = {"$regex": f"^{month}"}
-    records = await db.attendance.find(query, {"_id": 0}).to_list(1000)
+    records = await db.attendance.find(query, {"_id": 0}).to_list(None)
     total = len(records)
     present = len([r for r in records if r["status"] == "present"])
     absent = len([r for r in records if r["status"] == "absent"])
@@ -1924,9 +1955,21 @@ async def delete_attendance_session(
     session_id: str,
     admin: User = Depends(require_admin),
 ):
-    await db.attendance.delete_many({"session_id": session_id})
-    await db.attendance_sessions.delete_one({"session_id": session_id})
-    return {"message": "Attendance session deleted"}
+    async def remove(tx):
+        session = await db.attendance_sessions.find_one({"session_id": session_id}, session=tx)
+        rows = await db.attendance.find({"session_id": session_id}, session=tx).to_list(None)
+        if not session and not rows:
+            raise HTTPException(404, "Attendance session not found")
+        now = datetime.now(timezone.utc)
+        audit_id = uuid.uuid4().hex
+        await db.attendance_audit.insert_one({"_id": audit_id, "action": "delete", "session_id": session_id, "actor": admin.user_id, "at": now, "session": session, "record_count": len(rows)}, session=tx)
+        if rows:
+            await db.attendance_deleted_records.insert_many([{"audit_id": audit_id, "record": row} for row in rows], session=tx)
+        await db.attendance.delete_many({"session_id": session_id}, session=tx)
+        await db.attendance_sessions.delete_one({"session_id": session_id}, session=tx)
+        return {"message": "Attendance session deleted"}
+    async with await client.start_session() as tx:
+        return await tx.with_transaction(remove)
 
 
 @api_router.get("/attendance/dates/{attendance_type}")
@@ -1942,7 +1985,7 @@ async def get_attendance_dates(
                 "status": 1,
                 "session_id": 1,
             },
-        ).to_list(5000)
+        ).to_list(None)
         grouped = {}
         for record in records:
             date = record["date"]
@@ -1968,7 +2011,7 @@ async def get_attendance_dates(
             "status": 1,
             "session_id": 1,
         },
-    ).to_list(5000)
+    ).to_list(None)
     grouped = {}
     for record in records:
         date = record["date"]
@@ -1990,7 +2033,7 @@ async def get_attendance_history_details(
     session_id: str,
     current_user: User = Depends(get_current_user),
 ):
-    records = await db.attendance.find({"session_id": session_id}).to_list(1000)
+    records = await db.attendance.find({"session_id": session_id}).to_list(None)
     result = []
     for record in records:
         user = await db.users.find_one(
@@ -2023,43 +2066,25 @@ async def update_attendance_session(
     data: UpdateAttendanceSessionRequest,
     current_user: User = Depends(get_current_user),
 ):
-    """Update existing attendance session"""
     await require_permission("attendance", current_user)
-    session = await db.attendance_sessions.find_one({"session_id": session_id})
-    if not session:
-        raise HTTPException(
-            status_code=404,
-            detail="Attendance session not found",
-        )
-    updated = 0
-    for record in data.records:
-        result = await db.attendance.update_one(
-            {
-                "attendance_id": record.attendance_id,
-                "session_id": session_id,
-            },
-            {
-                "$set": {
-                    "status": record.status,
-                    "marked_by": current_user.user_id,
-                    "updated_at": datetime.now(timezone.utc),
-                }
-            },
-        )
-        if result.matched_count > 0:
-            updated += 1
-    await db.attendance_sessions.update_one(
-        {"session_id": session_id},
-        {
-            "$set": {
-                "updated_at": datetime.now(timezone.utc),
-            }
-        },
-    )
-    return {
-        "message": "Attendance updated successfully",
-        "updated_count": updated,
-    }
+    ids = validate_attendance_items(data.records, "attendance_id")
+    async def update(tx):
+        session = await db.attendance_sessions.find_one({"session_id": session_id}, session=tx)
+        if not session:
+            raise HTTPException(404, "Attendance session not found")
+        rows = await db.attendance.find({"session_id": session_id, "attendance_id": {"$in": ids}}, session=tx).to_list(None)
+        if len(rows) != len(ids) or {r["attendance_id"] for r in rows} != set(ids):
+            raise HTTPException(409, "Attendance records do not match session")
+        now = datetime.now(timezone.utc)
+        for record in data.records:
+            result = await db.attendance.update_one({"session_id": session_id, "attendance_id": record.attendance_id}, {"$set": {"status": record.status, "marked_by": current_user.user_id, "updated_at": now}}, session=tx)
+            if result.matched_count != 1:
+                raise HTTPException(409, "Attendance record changed")
+        await db.attendance_sessions.update_one({"session_id": session_id}, {"$set": {"updated_at": now}}, session=tx)
+        await db.attendance_audit.insert_one({"action": "update", "session_id": session_id, "actor": current_user.user_id, "at": now, "before": rows, "after": [r.dict() for r in data.records]}, session=tx)
+        return {"message": "Attendance updated successfully", "updated_count": len(ids)}
+    async with await client.start_session() as tx:
+        return await tx.with_transaction(update)
 
 
 @api_router.get("/attendance/history/{attendance_type}")
@@ -2068,7 +2093,7 @@ async def get_attendance_history(
 ):
     records = await db.attendance.find(
         {"attendance_type": attendance_type}, {"_id": 0}
-    ).to_list(5000)
+    ).to_list(None)
     grouped = {}
     for record in records:
         session_id = record.get("session_id")
@@ -2116,7 +2141,7 @@ async def get_overall_attendance_stats(
             "status": 1,
             "session_id": 1,
         },
-    ).to_list(10000)
+    ).to_list(None)
     present = len([r for r in records if r["status"] == "present"])
     absent = len([r for r in records if r["status"] == "absent"])
     total = present + absent
@@ -2141,42 +2166,56 @@ async def export_attendance(
         "attendance",
         current_user,
     )
+    from calendar import monthrange
+    from io import BytesIO
+    from starlette.concurrency import run_in_threadpool
+
+    if attendance_type not in ("practice", "khidmat", "duties"):
+        raise HTTPException(422, "Invalid attendance type")
     query = {"attendance_type": attendance_type}
-    if start_month and end_month:
-        query["date"] = {"$gte": f"{start_month}-01", "$lte": f"{end_month}-31"}
-    records = await db.attendance.find(query).to_list(10000)
-    if start_month and end_month:
-        query["date"] = {"$gte": f"{start_month}-01", "$lte": f"{end_month}-31"}
+    bounds = {}
+    for value, lower in ((start_month, True), (end_month, False)):
+        if value is None:
+            continue
+        try:
+            month = datetime.strptime(value, "%Y-%m")
+            if month.strftime("%Y-%m") != value:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(422, "Invalid month; expected YYYY-MM")
+        day = 1 if lower else monthrange(month.year, month.month)[1]
+        bounds["$gte" if lower else "$lte"] = f"{value}-{day:02d}"
+    if start_month and end_month and start_month > end_month:
+        raise HTTPException(422, "Start month must not exceed end month")
+    if bounds:
+        query["date"] = bounds
+    records = await db.attendance.find(query, {"_id": 0}).sort([("date", 1), ("session_id", 1), ("user_id", 1)]).to_list(None)
+    if len(records) > 1048575:
+        raise HTTPException(422, "Export exceeds Excel row limit; select a shorter period")
+    ids = list({r.get("user_id") for r in records if r.get("user_id")})
+    users = {}
+    for offset in range(0, len(ids), 500):
+        async for user in db.users.find({"user_id": {"$in": ids[offset:offset+500]}}, {"_id": 0, "user_id": 1, "name": 1, "its_no": 1}):
+            users[user["user_id"]] = user
     export_rows = []
     for record in records:
-        user = await db.users.find_one(
-            {"user_id": record["user_id"]},
-            {
-                "_id": 0,
-                "name": 1,
-                "its_no": 1,
-            },
-        )
-        export_rows.append(
-            {
-                "session_id": record["session_id"],
-                "date": record["date"],
-                "attendance_type": record["attendance_type"],
-                "event_name": record.get("event_name"),
-                "name": user.get("name", "") if user else "",
-                "its_no": user.get("its_no", "") if user else "",
-                "status": record["status"],
-            }
-        )
+        user = users.get(record.get("user_id"), {})
+        export_rows.append({
+            "date": record.get("date"),
+            "attendance_type": record.get("attendance_type"),
+            "event_name": record.get("event_name"),
+            "name": user.get("name") or record.get("member_name") or "Former/unknown member",
+            "its_no": user.get("its_no") or record.get("its_no") or "",
+            "status": record.get("status"),
+        })
+    buffer = BytesIO()
+    await run_in_threadpool(generate_attendance_excel, export_rows, buffer)
+    buffer.seek(0)
     filename = f"attendance_{attendance_type}.xlsx"
-    file_path = generate_attendance_excel(
-        export_rows,
-        filename,
-    )
-    return FileResponse(
-        path=file_path,
-        filename=filename,
+    return StreamingResponse(
+        buffer,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
     )
 
 

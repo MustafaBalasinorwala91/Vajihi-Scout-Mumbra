@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useCallback, useMemo, useRef } from 'react';
 
 import {
   View,
@@ -9,12 +9,19 @@ import {
   ActivityIndicator,
   Alert,
   Modal,
+  RefreshControl,
+  Platform,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useRouter, Stack, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import { Stack } from 'expo-router';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useTheme } from '../contexts/ThemeContext';
+import { useAuth } from '../contexts/AuthContext';
+import api from '../services/api';
+import { isAxiosError } from 'axios';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
+import { useIsFocused } from '@react-navigation/native';
 
 interface User {
   user_id: string;
@@ -47,229 +54,73 @@ export default function AssignTagsScreen() {
 
   const [saving, setSaving] = useState(false);
 
-  useEffect(() => {
-    fetchUsers();
-    fetchTags();
-  }, []);
-
-  // ==========================================
-  // FETCH MEMBERS
-  // ==========================================
-
-  const fetchUsers = async () => {
+  const { theme, darkMode } = useTheme();
+  const { user: currentUser, loading: authLoading } = useAuth();
+  const isAdmin = currentUser?.role === 'admin';
+  const insets = useSafeAreaInsets();
+  const focused = useIsFocused();
+  const styles = useMemo(() => createStyles(theme, darkMode), [theme, darkMode]);
+  const request = useRef<AbortController | null>(null);
+  const lock = useRef(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState('');
+  const load = useCallback(async () => {
+    request.current?.abort();
+    if (!isAdmin || !currentUser?.user_id) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setRefreshing(true);
+    setError('');
     try {
-      const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
-
-      const token = await AsyncStorage.getItem('session_token');
-
-      if (!token) {
-        setLoading(false);
-        return;
-      }
-
-      const response = await fetch(
-        `${BACKEND_URL}/api/users`,
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-        }
-      );
-
-      if (response.ok) {
-        const data = await response.json();
-
-        const members = data.filter(
-          (u: User) => u.role !== 'admin'
-        );
-
-        setUsers(members);
-      } else {
-        console.error(
-          'Failed to fetch users:',
-          response.status
-        );
-      }
-    } catch (error) {
-      console.error('Failed to fetch users:', error);
+      const [members, positions] = await Promise.all([
+        api.get<User[]>('/users', { signal: controller.signal }),
+        api.get<Tag[]>('/tags', { signal: controller.signal }),
+      ]);
+      if (controller.signal.aborted) return;
+      if (!Array.isArray(members.data) || !Array.isArray(positions.data)) throw new Error('Invalid response');
+      setUsers(members.data.filter(u => u.role !== 'admin'));
+      setTags(positions.data);
+    } catch {
+      if (!controller.signal.aborted) setError('Unable to load members and positions. Please retry.');
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) { setLoading(false); setRefreshing(false); }
     }
+  }, [isAdmin, currentUser?.user_id]);
+  useFocusEffect(useCallback(() => {
+    void load();
+    return () => request.current?.abort();
+  }, [load]));
+
+  const notify = (title: string, message: string) => {
+    if (Platform.OS === 'web') window.alert(`${title}: ${message}`);
+    else Alert.alert(title, message);
   };
-
-  // ==========================================
-  // FETCH POSITIONS / TAGS
-  // ==========================================
-
-  const fetchTags = async () => {
-    try {
-      const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
-
-      const token = await AsyncStorage.getItem('session_token');
-
-      if (!token) return;
-
-      const response = await fetch(
-        `${BACKEND_URL}/api/tags`,
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-        }
-      );
-
-      if (response.ok) {
-        const data = await response.json();
-
-        setTags(data);
-      } else {
-        console.error(
-          'Failed to fetch positions:',
-          response.status
-        );
-      }
-    } catch (error) {
-      console.error('Failed to fetch positions:', error);
-    }
-  };
-
-  // ==========================================
-  // ASSIGN / REMOVE POSITION
-  // ==========================================
-
   const handleAssignTag = async () => {
-    if (!selectedUser) {
-      Alert.alert(
-        'Error',
-        'Please select a member'
-      );
-      return;
+    if (!isAdmin || !selectedUser || lock.current || error || refreshing) return;
+    if (selectedTag === (selectedUser.tag || '')) { setModalVisible(false); return; }
+    if (selectedTag && !tags.some(t => t.value === selectedTag && t.active)) {
+      notify('Unavailable', 'Select an active position.'); return;
     }
-
+    lock.current = true;
     setSaving(true);
-
     try {
-      const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
-
-      const token = await AsyncStorage.getItem(
-        'session_token'
-      );
-
-      if (!token) {
-        Alert.alert(
-          'Error',
-          'Session expired. Please login again.'
-        );
-        return;
-      }
-
-      // ======================================
-      // REMOVE POSITION
-      // ======================================
-
-      if (selectedTag === '') {
-        const response = await fetch(
-          `${BACKEND_URL}/api/admin/users/${selectedUser.user_id}/tag`,
-          {
-            method: 'DELETE',
-            headers: {
-              Authorization: `Bearer ${token}`,
-            },
-          }
-        );
-
-        if (response.ok) {
-          Alert.alert(
-            'Success',
-            'Position removed successfully'
-          );
-        } else {
-          const errorData =
-            await response.json().catch(() => null);
-
-          Alert.alert(
-            'Error',
-            errorData?.detail ||
-            'Failed to remove position'
-          );
-
-          return;
-        }
-      }
-
-      // ======================================
-      // ASSIGN POSITION
-      // ======================================
-
-      else {
-        const response = await fetch(
-          `${BACKEND_URL}/api/admin/assign-tag`,
-          {
-            method: 'POST',
-
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
-
-            body: JSON.stringify({
-              user_id: selectedUser.user_id,
-              tag: selectedTag,
-            }),
-          }
-        );
-
-        if (response.ok) {
-          Alert.alert(
-            'Success',
-            'Position assigned successfully'
-          );
-        } else {
-          const errorData =
-            await response.json().catch(() => null);
-
-          Alert.alert(
-            'Error',
-            errorData?.detail ||
-            'Failed to assign position'
-          );
-
-          return;
-        }
-      }
-
-      // ======================================
-      // REFRESH SCREEN
-      // ======================================
-
+      if (selectedTag) await api.post('/admin/assign-tag', { user_id: selectedUser.user_id, tag: selectedTag });
+      else await api.delete(`/admin/users/${encodeURIComponent(selectedUser.user_id)}/tag`);
       setModalVisible(false);
-
       setSelectedUser(null);
-
       setSelectedTag('');
-
-      await fetchUsers();
-
-    } catch (error) {
-      console.error(
-        'Failed to update position:',
-        error
-      );
-
-      Alert.alert(
-        'Error',
-        'Something went wrong while updating the position'
-      );
-    } finally {
-      setSaving(false);
-    }
+      await load();
+      notify('Success', selectedTag ? 'Position assigned successfully' : 'Position removed successfully');
+    } catch (err) {
+      setModalVisible(false);
+      await load();
+      const detail = isAxiosError(err) ? err.response?.data?.detail : undefined;
+      notify('Unable to confirm update', typeof detail === 'string' ? detail : 'Check the refreshed member position before trying again.');
+    } finally { lock.current = false; setSaving(false); }
   };
-
-  // ==========================================
-  // OPEN POSITION MODAL
-  // ==========================================
 
   const openTagModal = (user: User) => {
+    if (!isAdmin || saving || refreshing || error) return;
     setSelectedUser(user);
 
     setSelectedTag(user.tag || '');
@@ -298,19 +149,22 @@ export default function AssignTagsScreen() {
       (t) => t.value === tag
     );
 
-    return tagObj?.name || 'No Position';
+    return tagObj?.name || tag || 'No Position';
   };
 
   // ==========================================
   // LOADING
   // ==========================================
 
-  if (loading) {
+  if (!authLoading && !isAdmin) {
+    return <View style={styles.loadingContainer}><Text style={styles.userName}>Administrator access required.</Text><TouchableOpacity onPress={() => router.back()}><Text style={{ color: theme.accent, padding: 16 }}>Go back</Text></TouchableOpacity></View>;
+  }
+  if (authLoading || loading) {
     return (
       <View style={styles.loadingContainer}>
         <ActivityIndicator
           size="large"
-          color="#5B4FCE"
+          color={theme.accent}
         />
       </View>
     );
@@ -323,11 +177,12 @@ export default function AssignTagsScreen() {
   return (
     <View style={styles.container}>
       <Stack.Screen options={{ headerShown: false }} />
+      {focused && <StatusBar style="light" />}
       <LinearGradient
         colors={['#32166F', '#5B3FE8']}
         start={{ x: 0, y: 0 }}
         end={{ x: 1, y: 1 }}
-        style={styles.header}
+        style={[styles.header, { paddingTop: insets.top + 20 }]}
       >
         <View style={styles.headerTop}>
           <TouchableOpacity
@@ -361,7 +216,7 @@ export default function AssignTagsScreen() {
         <Ionicons
           name="information-circle"
           size={24}
-          color="#5B4FCE"
+          color={theme.accent}
         />
 
         <Text style={styles.infoText}>
@@ -376,10 +231,14 @@ export default function AssignTagsScreen() {
 
       <ScrollView
         style={styles.scrollView}
+        contentContainerStyle={{ paddingBottom: insets.bottom + 16 }}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={load} tintColor={theme.accent} colors={[theme.primary]} />}
         showsVerticalScrollIndicator={false}
       >
 
-        {users.map((user) => (
+        {error ? <TouchableOpacity style={styles.infoCard} onPress={load}><Text style={styles.infoText}>{error} Tap to retry.</Text></TouchableOpacity> : null}
+        {!error && !refreshing && users.length === 0 ? <Text style={[styles.infoText, { padding: 16 }]}>No members found.</Text> : null}
+        {!error && users.map((user) => (
 
           <TouchableOpacity
             key={user.user_id}
@@ -438,7 +297,7 @@ export default function AssignTagsScreen() {
               <Ionicons
                 name="chevron-forward"
                 size={20}
-                color="#666"
+                color={theme.subtitle}
               />
 
             </View>
@@ -453,11 +312,11 @@ export default function AssignTagsScreen() {
       {/* Position Management Modal */}
 
       <Modal
-        visible={modalVisible}
+        visible={modalVisible && isAdmin}
         animationType="slide"
         transparent
         onRequestClose={() =>
-          setModalVisible(false)
+          !saving && setModalVisible(false)
         }
       >
 
@@ -475,14 +334,14 @@ export default function AssignTagsScreen() {
 
               <TouchableOpacity
                 onPress={() =>
-                  setModalVisible(false)
+                  !saving && setModalVisible(false)
                 }
               >
 
                 <Ionicons
                   name="close"
                   size={28}
-                  color="#666"
+                  color={theme.subtitle}
                 />
 
               </TouchableOpacity>
@@ -515,7 +374,7 @@ export default function AssignTagsScreen() {
 
               <View style={styles.tagsContainer}>
 
-                {tags.map((tag) => (
+                {tags.filter(tag => tag.active).map((tag) => (
 
                   <TouchableOpacity
                     key={tag.value}
@@ -644,11 +503,11 @@ export default function AssignTagsScreen() {
               <TouchableOpacity
                 style={[
                   styles.saveButton,
-                  saving &&
+                  (saving || refreshing || !!error || selectedTag === (selectedUser?.tag || '')) &&
                   styles.saveButtonDisabled,
                 ]}
                 onPress={handleAssignTag}
-                disabled={saving}
+                disabled={saving || refreshing || !!error || !isAdmin || selectedTag === (selectedUser?.tag || '')}
                 activeOpacity={0.8}
               >
 
@@ -689,11 +548,11 @@ export default function AssignTagsScreen() {
 // STYLES
 // ==========================================
 
-const styles = StyleSheet.create({
+const createStyles = (theme: ReturnType<typeof useTheme>['theme'], darkMode: boolean) => StyleSheet.create({
 
   container: {
     flex: 1,
-    backgroundColor: '#f5f5f5',
+    backgroundColor: darkMode ? theme.background : '#f5f5f5',
   },
   header: {
     paddingTop: 70,
@@ -738,7 +597,7 @@ const styles = StyleSheet.create({
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
-    backgroundColor: '#f5f5f5',
+    backgroundColor: darkMode ? theme.background : '#f5f5f5',
   },
 
 
@@ -748,7 +607,7 @@ const styles = StyleSheet.create({
 
   infoCard: {
     flexDirection: 'row',
-    backgroundColor: '#E3F2FD',
+    backgroundColor: darkMode ? theme.infoBackground : '#E3F2FD',
     margin: 16,
     padding: 16,
     borderRadius: 12,
@@ -757,7 +616,7 @@ const styles = StyleSheet.create({
 
   infoText: {
     fontSize: 14,
-    color: '#1565C0',
+    color: darkMode ? theme.info : '#1565C0',
     marginLeft: 12,
     flex: 1,
   },
@@ -776,7 +635,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
 
-    backgroundColor: '#fff',
+    backgroundColor: theme.card,
 
     marginHorizontal: 16,
     marginBottom: 8,
@@ -790,10 +649,10 @@ const styles = StyleSheet.create({
       width: 0,
       height: 1,
     },
-    shadowOpacity: 0.05,
+    shadowOpacity: darkMode ? 0 : 0.05,
     shadowRadius: 2,
 
-    elevation: 1,
+    elevation: darkMode ? 0 : 1,
   },
 
   userInfo: {
@@ -803,22 +662,24 @@ const styles = StyleSheet.create({
   userName: {
     fontSize: 16,
     fontWeight: '600',
-    color: '#1a1a2e',
+    color: theme.title,
   },
 
   userEmail: {
     fontSize: 12,
-    color: '#666',
+    color: theme.subtitle,
     marginTop: 2,
   },
 
   tagContainer: {
+    maxWidth: '48%',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
   },
 
   tagBadge: {
+    flexShrink: 1,
     paddingHorizontal: 12,
     paddingVertical: 6,
     borderRadius: 16,
@@ -832,7 +693,7 @@ const styles = StyleSheet.create({
 
   noTag: {
     fontSize: 12,
-    color: '#999',
+    color: theme.subtitle,
     fontStyle: 'italic',
   },
 
@@ -843,15 +704,16 @@ const styles = StyleSheet.create({
 
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.5)',
+    backgroundColor: theme.overlay,
     justifyContent: 'center',
     alignItems: 'center',
   },
 
   modalContent: {
-    backgroundColor: '#fff',
+    backgroundColor: theme.card,
     borderRadius: 16,
     width: '90%',
+    maxWidth: 560,
     maxHeight: '80%',
   },
 
@@ -863,13 +725,13 @@ const styles = StyleSheet.create({
     padding: 16,
 
     borderBottomWidth: 1,
-    borderBottomColor: '#eee',
+    borderBottomColor: theme.divider,
   },
 
   modalTitle: {
     fontSize: 18,
     fontWeight: 'bold',
-    color: '#1a1a2e',
+    color: theme.title,
   },
 
   modalScroll: {
@@ -884,12 +746,12 @@ const styles = StyleSheet.create({
   memberName: {
     fontSize: 18,
     fontWeight: '600',
-    color: '#1a1a2e',
+    color: theme.title,
   },
 
   memberEmail: {
     fontSize: 14,
-    color: '#666',
+    color: theme.subtitle,
     marginBottom: 24,
   },
 
@@ -912,11 +774,11 @@ const styles = StyleSheet.create({
 
     borderWidth: 2,
 
-    backgroundColor: '#fff',
+    backgroundColor: theme.card,
   },
 
   tagOptionSelected: {
-    backgroundColor: '#f5f5f5',
+    backgroundColor: darkMode ? theme.iconBackground : '#f5f5f5',
   },
 
   tagColorIndicator: {
@@ -928,7 +790,7 @@ const styles = StyleSheet.create({
 
   tagOptionText: {
     fontSize: 16,
-    color: '#1a1a2e',
+    color: theme.title,
     flex: 1,
   },
 

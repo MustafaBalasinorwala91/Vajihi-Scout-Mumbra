@@ -1,251 +1,62 @@
-import { wp, hp } from '../../utils/responsive';
-import { rf } from '../../utils/fonts';
-import React, {
-    useEffect,
-    useRef,
-    useState,
-} from 'react';
-
-import {
-    TouchableOpacity,
-    StyleSheet,
-    Animated,
-    View,
-} from 'react-native';
-
-import {
-    Ionicons,
-} from '@expo/vector-icons';
-
-import { useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Animated, StyleSheet, TouchableOpacity, View, AccessibilityInfo } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { useRouter, useFocusEffect } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import api from '../../services/api';
-
-interface Props {
-    color?: string;
-    size?: number;
-}
-
-export default function NotificationBell({
-    color = '#fff',
-    size = rf(28),
-}: Props) {
-
+import { rf } from '../../utils/fonts';
+import { useAuth } from '../../contexts/AuthContext';
+interface Props { color?: string; size?: number }
+export default function NotificationBell({ color = '#fff', size = rf(28) }: Props) {
     const router = useRouter();
-
-    const [animationStarted, setAnimationStarted] =
-        useState(false);
-
-    const [hasUnread, setHasUnread] =
-        useState(false);
-
-    const shakeAnim =
-        useRef(new Animated.Value(0)).current;
-
-    const animationLoop =
-        useRef<Animated.CompositeAnimation | null>(null);
-
-    const mountedRef = useRef(true);
-
+    const { user } = useAuth();
+    const [hasUnread, setHasUnread] = useState(false);
+    const [focused, setFocused] = useState(false);
+    const [reduceMotion, setReduceMotion] = useState(true);
+    const shake = useRef(new Animated.Value(0)).current;
     useEffect(() => {
-
-        mountedRef.current = true;
-
-        loadNotifications();
-
-        const interval = setInterval(() => {
-            loadNotifications();
-        }, 60000);
-
-        return () => {
-
-            mountedRef.current = false;
-
-            clearInterval(interval);
-
-            animationLoop.current?.stop();
-
-        };
-
+        let active = true;
+        AccessibilityInfo.isReduceMotionEnabled().then(v => { if (active) setReduceMotion(v); }).catch(() => { });
+        const sub = AccessibilityInfo.addEventListener('reduceMotionChanged', setReduceMotion);
+        return () => { active = false; sub.remove(); };
     }, []);
-
-    async function loadNotifications() {
-
-        try {
-
-            const token =
-                await AsyncStorage.getItem(
-                    'session_token'
-                );
-
-            if (!token) {
-
-                setHasUnread(false);
-
-                return;
-            }
-
-            const response =
-                await api.get('/notifications/my');
-
-            if (!mountedRef.current) return;
-
-            const unread =
-                response.data.filter(
-                    (item: any) => !item.is_read
-                );
-
-            if (unread.length > 0) {
-
-                setHasUnread(true);
-
-                if (!animationStarted) {
-
-                    startBellAnimation();
-
-                    setAnimationStarted(true);
-                }
-
-            } else {
-
-                setHasUnread(false);
-
-                animationLoop.current?.stop();
-
-                shakeAnim.setValue(0);
-
-                setAnimationStarted(false);
-            }
-
-        } catch (error: any) {
-
-            if (error?.response?.status === 401) {
-
-                setHasUnread(false);
-
-                return;
-            }
-
-            console.error(
-                'Notification error:',
-                error
-            );
-        }
-    }
-
-    function startBellAnimation() {
-
-        animationLoop.current = Animated.loop(
-
-            Animated.sequence([
-
-                Animated.timing(shakeAnim, {
-                    toValue: 1,
-                    duration: 120,
-                    useNativeDriver: true,
-                }),
-
-                Animated.timing(shakeAnim, {
-                    toValue: -1,
-                    duration: 120,
-                    useNativeDriver: true,
-                }),
-
-                Animated.timing(shakeAnim, {
-                    toValue: 1,
-                    duration: 120,
-                    useNativeDriver: true,
-                }),
-
-                Animated.timing(shakeAnim, {
-                    toValue: 0,
-                    duration: 120,
-                    useNativeDriver: true,
-                }),
-
-                Animated.delay(2500),
-
-            ])
-
-        );
-
-        animationLoop.current.start();
-    }
-
-    const rotate = shakeAnim.interpolate({
-
-        inputRange: [-1, 1],
-
-        outputRange: ['-12deg', '12deg'],
-
-    });
-
-    return (
-
-        <TouchableOpacity
-            activeOpacity={0.8}
-            style={styles.container}
-            onPress={() => {
-
-                setHasUnread(false);
-
-                animationLoop.current?.stop();
-
-                setAnimationStarted(false);
-
-                router.push('/notifications');
-
-            }}
-        >
-
-            <Animated.View
-                style={{
-                    transform: [{ rotate }],
-                }}
-            >
-
-                <Ionicons
-                    name="notifications"
-                    size={size || rf(28)}
-                    color={color}
-                />
-
-            </Animated.View>
-
-            {hasUnread && (
-                <View style={styles.dot} />
-            )}
-
-        </TouchableOpacity>
-
-    );
+    useFocusEffect(useCallback(() => {
+        let active = true;
+        let pending = false;
+        const controller = new AbortController();
+        setFocused(true);
+        setHasUnread(false);
+        const load = async () => {
+            if (pending || !active) return;
+            pending = true;
+            try {
+                const token = await AsyncStorage.getItem('session_token');
+                if (!active) return;
+                if (!token || !user?.user_id) { setHasUnread(false); return; }
+                const response = await api.get('/notifications/my', { signal: controller.signal });
+                if (active && Array.isArray(response.data)) setHasUnread(response.data.some(item => !item.is_read));
+            } catch (error: any) {
+                if (active && [401, 403].includes(error?.response?.status)) setHasUnread(false);
+            } finally { pending = false; }
+        };
+        void load();
+        const timer = setInterval(load, 60000);
+        return () => { active = false; controller.abort(); clearInterval(timer); setFocused(false); };
+    }, [user?.user_id]));
+    useEffect(() => {
+        if (!hasUnread || !focused || reduceMotion) { shake.setValue(0); return; }
+        const loop = Animated.loop(Animated.sequence([
+            ...[1, -1, 1, 0].map(toValue => Animated.timing(shake, { toValue, duration: 120, useNativeDriver: true, isInteraction: false })),
+            Animated.delay(2500),
+        ]));
+        loop.start();
+        return () => { loop.stop(); shake.setValue(0); };
+    }, [hasUnread, focused, reduceMotion, shake]);
+    return <TouchableOpacity accessibilityRole="button" accessibilityLabel={hasUnread ? 'Notifications, unread messages' : 'Notifications'} activeOpacity={0.8} style={styles.container} onPress={() => router.push('/notifications')}>
+        <Animated.View style={{ transform: [{ rotate: shake.interpolate({ inputRange: [-1, 1], outputRange: ['-12deg', '12deg'] }) }] }}>
+            <Ionicons name="notifications" size={size} color={color} />
+        </Animated.View>
+        {hasUnread && <View style={styles.dot} />}
+    </TouchableOpacity>;
 }
-
-const styles = StyleSheet.create({
-
-    container: {
-        justifyContent: 'center',
-        alignItems: 'center',
-
-        minWidth: wp('10%'),
-        minHeight: wp('10%'),
-    },
-
-    dot: {
-        position: 'absolute',
-
-        top: hp('0.3%'),
-        right: wp('0.3%'),
-
-        width: wp('3.2%'),
-        height: wp('3.2%'),
-
-        borderRadius: wp('5%'),
-
-        backgroundColor: '#FF3B30',
-
-        borderWidth: 2,
-        borderColor: '#fff',
-    },
-
-});
+const styles = StyleSheet.create({ container: { minWidth: 48, minHeight: 48, alignItems: 'center', justifyContent: 'center' }, dot: { position: 'absolute', top: 4, right: 4, width: 12, height: 12, borderRadius: 6, backgroundColor: '#FF3B30', borderWidth: 2, borderColor: '#fff' } });

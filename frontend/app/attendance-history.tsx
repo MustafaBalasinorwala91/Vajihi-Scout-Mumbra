@@ -1,137 +1,72 @@
-import React, { useEffect, useState } from 'react';
-import { useLocalSearchParams } from 'expo-router';
-import { TouchableOpacity } from 'react-native';
+import React, { useCallback, useRef, useState } from 'react';
+import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
+import { View, Text, FlatList, StyleSheet, RefreshControl, TouchableOpacity, ActivityIndicator, Alert, Platform } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import {
-    View,
-    Text,
-    FlatList,
-    StyleSheet,
-    StatusBar,
-    RefreshControl,
-} from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
-import { SafeAreaView } from 'react-native-safe-area-context';
-import { useRouter } from 'expo-router';
 import api from '../services/api';
 import { useTheme } from '../contexts/ThemeContext';
 import { useAuth } from '../contexts/AuthContext';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-export default function AttendanceHistoryScreen() {
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useIsFocused } from '@react-navigation/native';
+import { StatusBar } from 'expo-status-bar';
+import { rf } from '../utils/fonts';
 
-    const [history, setHistory] = useState<any[]>([]);
-    const [refreshing, setRefreshing] =
-        useState(false);
+type Session = { session_id: string; date: string; attendance_type: string; event_name?: string; present: number; absent: number };
+export default function AttendanceHistoryScreen() {
+    const [history, setHistory] = useState<Session[]>([]);
+    const [refreshing, setRefreshing] = useState(false);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState('');
+    const [exporting, setExporting] = useState(false);
+    const exportLock = useRef(false);
+    const request = useRef<AbortController | null>(null);
     const router = useRouter();
     const { user } = useAuth();
-    const { theme } = useTheme();
-    const formatDate = (date: string) =>
-        new Date(date).toLocaleDateString(
-            'en-IN',
-            {
-                day: 'numeric',
-                month: 'long',
-                year: 'numeric',
-            }
-        );
-
-    const canManageAttendance =
-        user?.role === 'admin' ||
-        user?.permissions?.attendance;
-    const { type } = useLocalSearchParams();
-
-    useEffect(() => {
-
-        if (type) {
-
-            loadHistory();
-
-        }
-
-    }, [type, canManageAttendance]);
-    const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
-
-    const loadHistory = async () => {
-
+    const { theme, darkMode } = useTheme();
+    const insets = useSafeAreaInsets();
+    const isFocused = useIsFocused();
+    const { type } = useLocalSearchParams<{ type: string }>();
+    const valid = typeof type === 'string' && ['practice', 'khidmat', 'duties'].includes(type);
+    const canManageAttendance = user?.role === 'admin' || !!user?.permissions?.attendance;
+    const formatDate = (date: string) => new Date(date + 'T00:00:00Z').toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+    const loadHistory = useCallback(async (refresh = false) => {
+        request.current?.abort();
+        const controller = new AbortController(); request.current = controller;
+        setError(''); setHistory([]); setLoading(!refresh); setRefreshing(refresh);
         try {
-
-            const endpoint =
-                `${BACKEND_URL}/api/attendance/history/${type}`;
-            const response = await api.get(
-                endpoint,
-                {
-                    withCredentials: true,
-                }
-            );
-
-            setHistory(response.data);
-
-        } catch (error) {
-
-            console.error(error);
-
-        }
-    };
+            if (!user?.user_id || !valid) throw new Error('Invalid attendance category');
+            const { data } = await api.get(`/attendance/history/${type}`, { signal: controller.signal });
+            if (!Array.isArray(data) || data.some(r => !r.session_id || r.attendance_type !== type || typeof r.date !== 'string' || !Number.isFinite(r.present) || !Number.isFinite(r.absent)) || new Set(data.map(r => r.session_id)).size !== data.length) throw new Error('Invalid history');
+            if (!controller.signal.aborted) setHistory(data);
+        } catch { if (!controller.signal.aborted) setError('Unable to load attendance history. Pull down to retry.'); }
+        finally { if (!controller.signal.aborted) { setLoading(false); setRefreshing(false); } }
+    }, [type, valid, user?.user_id]);
+    useFocusEffect(useCallback(() => { void loadHistory(); return () => request.current?.abort(); }, [loadHistory]));
     const handleExport = async () => {
+        if (!canManageAttendance || !valid || exportLock.current) return;
+        exportLock.current = true; setExporting(true);
         try {
-
-            const token =
-                await AsyncStorage.getItem(
-                    'session_token'
-                );
-
-            if (!token) {
-                alert('Please login again');
-                return;
+            const filename = `attendance_${type}.xlsx`;
+            if (Platform.OS === 'web') {
+                const { data } = await api.get('/attendance/export', { params: { attendance_type: type }, responseType: 'blob' });
+                const url = URL.createObjectURL(data);
+                const link = document.createElement('a'); link.href = url; link.download = filename; document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+            } else {
+                const token = await AsyncStorage.getItem('session_token');
+                if (!token || !FileSystem.cacheDirectory || !await Sharing.isAvailableAsync()) throw new Error('Export unavailable');
+                const base = api.defaults.baseURL;
+                if (!base) throw new Error('Missing API URL');
+                const result = await FileSystem.downloadAsync(`${base.replace(/\/$/, '')}/attendance/export?attendance_type=${encodeURIComponent(type)}`, `${FileSystem.cacheDirectory}${Date.now()}_${filename}`, { headers: { Authorization: `Bearer ${token}` } });
+                if (result.status !== 200) { await FileSystem.deleteAsync(result.uri, { idempotent: true }); throw new Error('Export failed'); }
+                await Sharing.shareAsync(result.uri, { mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
             }
-
-            const fileUri =
-                `${FileSystem.documentDirectory}attendance_${type}.xlsx`;
-
-            const downloadResumable =
-                FileSystem.createDownloadResumable(
-                    `${BACKEND_URL}/api/attendance/export?attendance_type=${type}`,
-                    fileUri,
-                    {
-                        headers: {
-                            Authorization: `Bearer ${token}`,
-                        },
-                    }
-                );
-
-            const result =
-                await downloadResumable.downloadAsync();
-
-            if (result?.uri) {
-                await Sharing.shareAsync(
-                    result.uri
-                );
-            }
-
-        } catch (error) {
-
-            console.log(
-                'Export error:',
-                error
-            );
-
-            alert(
-                'Failed to export attendance'
-            );
-        }
+        } catch { if (Platform.OS === 'web') globalThis.alert('Failed to export attendance'); else Alert.alert('Export failed', 'Unable to export attendance. Please try again.'); }
+        finally { exportLock.current = false; setExporting(false); }
     };
-
-    const onRefresh = async () => {
-
-        setRefreshing(true);
-
-        await loadHistory();
-
-        setRefreshing(false);
-    };
-
+    const onRefresh = () => void loadHistory(true);
     return (
         <View
             style={[
@@ -140,15 +75,11 @@ export default function AttendanceHistoryScreen() {
             ]}
         >
 
-            <StatusBar
-                translucent
-                backgroundColor="transparent"
-                barStyle="light-content"
-            />
+            {isFocused && <StatusBar style="light" />}
 
             <LinearGradient
                 colors={['#2B145A', '#5B3DF5']}
-                style={styles.header}
+                style={[styles.header, { paddingTop: insets.top + 16 }]}
             >
 
                 <View style={styles.headerTop}>
@@ -168,18 +99,16 @@ export default function AttendanceHistoryScreen() {
                     <View style={styles.headerTextWrapper}>
                         <Text
                             style={styles.headerTitle}
-                            allowFontScaling={false}
                         >
                             Attendance History
                         </Text>
 
                         <Text
                             style={styles.headerSubtitle}
-                            allowFontScaling={false}
                         >
                             {canManageAttendance
                                 ? 'View all saved attendance records'
-                                : 'View your attendance records'}
+                                : 'View saved attendance records'}
                         </Text>
                     </View>
 
@@ -187,9 +116,10 @@ export default function AttendanceHistoryScreen() {
                         <TouchableOpacity
                             style={styles.exportButton}
                             onPress={handleExport}
+                            disabled={exporting}
                         >
                             <Ionicons
-                                name="download-outline"
+                                name={exporting ? "time-outline" : "download-outline"}
                                 size={22}
                                 color="#fff"
                             />
@@ -209,7 +139,7 @@ export default function AttendanceHistoryScreen() {
                     />
                 }
                 data={history}
-                ListEmptyComponent={
+                ListEmptyComponent={loading ? <ActivityIndicator style={{ marginTop: 40 }} color={theme.accent} size="large" /> : error ? <TouchableOpacity onPress={() => void loadHistory()} style={styles.emptyContainer}><Text style={{ color: theme.danger, textAlign: "center", padding: 20 }}>{error}</Text></TouchableOpacity> :
                     <View style={styles.emptyContainer}>
                         <Ionicons
                             name="calendar-outline"
@@ -238,13 +168,14 @@ export default function AttendanceHistoryScreen() {
                 }
 
                 keyExtractor={(item) =>
-                    `${item.attendance_type}-${item.date}-${item.event_name || "default"}`
+                    item.session_id
                 }
 
                 contentContainerStyle={{
                     flexGrow: 1,
                     paddingTop: 22,
-                    paddingBottom: 40,
+                    paddingBottom: 40 + insets.bottom,
+                    width: "100%", maxWidth: 760, alignSelf: "center",
                 }}
 
                 showsVerticalScrollIndicator={false}
@@ -257,7 +188,7 @@ export default function AttendanceHistoryScreen() {
                             styles.card,
                             {
                                 backgroundColor: theme.card,
-                                borderColor: theme.border,
+                                borderColor: theme.border, elevation: darkMode ? 0 : 4, shadowOpacity: darkMode ? 0 : 0.08,
                             },
                         ]}
                         onPress={() =>
@@ -275,7 +206,7 @@ export default function AttendanceHistoryScreen() {
 
                         <View style={styles.topRow}>
 
-                            <View>
+                            <View style={{ flex: 1, minWidth: 0 }}>
                                 <Text
                                     style={[
                                         styles.date,
@@ -299,9 +230,8 @@ export default function AttendanceHistoryScreen() {
                             </View>
 
                             <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                                <View style={styles.typeBadge}>
-                                    <Text style={styles.typeText}
-                                        allowFontScaling={false}>
+                                <View style={[styles.typeBadge, { backgroundColor: theme.iconBackground }]}>
+                                    <Text style={[styles.typeText, { color: theme.accent }]}>
                                         {item.attendance_type}
                                     </Text>
                                 </View>
@@ -328,8 +258,7 @@ export default function AttendanceHistoryScreen() {
                                     ]}
                                 />
 
-                                <Text style={styles.present}
-                                    allowFontScaling={false}>
+                                <Text style={[styles.present, { color: theme.success }]}>
                                     Present: {item.present}
                                 </Text>
 
@@ -346,8 +275,7 @@ export default function AttendanceHistoryScreen() {
                                     ]}
                                 />
 
-                                <Text style={styles.absent}
-                                    allowFontScaling={false}>
+                                <Text style={[styles.absent, { color: theme.danger }]}>
                                     Absent: {item.absent}
                                 </Text>
 
@@ -381,7 +309,7 @@ const styles = StyleSheet.create({
     },
 
     header: {
-        paddingTop: 80,
+        paddingTop: 16,
         paddingBottom: 40,
         paddingHorizontal: 24,
 
@@ -398,7 +326,7 @@ const styles = StyleSheet.create({
         marginLeft: 16,
     },
     headerTitle: {
-        fontSize: 28,
+        fontSize: rf(24),
         fontWeight: '800',
         color: '#fff',
     },
@@ -449,7 +377,7 @@ const styles = StyleSheet.create({
     },
 
     date: {
-        fontSize: 22,
+        fontSize: rf(20),
         fontWeight: '800',
         color: '#16162E',
     },

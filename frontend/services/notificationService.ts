@@ -1,55 +1,39 @@
-import * as Notifications from "expo-notifications";
-import * as Device from "expo-device";
-import { Platform } from "react-native";
+import Constants, { ExecutionEnvironment } from 'expo-constants';
+import * as Device from 'expo-device';
+import { Platform } from 'react-native';
 
-export async function registerForPushNotifications() {
-    if (!Device.isDevice) {
-        console.log("Must use physical device");
-        return null;
-    }
-
-    const { status: existingStatus } =
-        await Notifications.getPermissionsAsync();
-
-    let finalStatus = existingStatus;
-
-    if (existingStatus !== "granted") {
-        const { status } =
-            await Notifications.requestPermissionsAsync();
-
-        finalStatus = status;
-    }
-
-    if (finalStatus !== "granted") {
-        return null;
-    }
+export async function registerForPushNotifications(): Promise<string | null> {
+    if (Platform.OS !== 'android' && Platform.OS !== 'ios') return null;
+    if (Constants.executionEnvironment === ExecutionEnvironment.StoreClient) return null;
+    if (!Device.isDevice) return null;
 
     try {
-        const tokenData =
-            await Notifications.getExpoPushTokenAsync();
+        const Notifications = await import('expo-notifications');
 
-        const token = tokenData.data;
-
-        console.log("EXPO TOKEN:", token);
-
-        if (Platform.OS === "android") {
-            await Notifications.setNotificationChannelAsync(
-                "default",
-                {
-                    name: "default",
-                    importance:
-                        Notifications.AndroidImportance.MAX,
-                }
-            );
+        if (Platform.OS === 'android') {
+            await Notifications.setNotificationChannelAsync('default', {
+                name: 'default',
+                importance: Notifications.AndroidImportance.MAX,
+            });
         }
 
-        return token;
-    } catch (error) {
-        console.log(
-            "Failed to get Expo Push Token:",
-            error
-        );
+        let { status } = await Notifications.getPermissionsAsync();
+        if (status !== 'granted') {
+            ({ status } = await Notifications.requestPermissionsAsync());
+        }
+        if (status !== 'granted') return null;
 
+        const projectId = Constants.easConfig?.projectId ??
+            Constants.expoConfig?.extra?.eas?.projectId;
+        if (typeof projectId !== 'string' || !projectId) {
+            if (__DEV__) console.warn('Push registration skipped: EAS project ID missing.');
+            return null;
+        }
+
+        const { data } = await Notifications.getExpoPushTokenAsync({ projectId });
+        return data;
+    } catch {
+        if (__DEV__) console.warn('Push registration failed. Check native notification configuration and connectivity.');
         return null;
     }
 }

@@ -1,10 +1,12 @@
 import React, {
     useEffect,
     useState,
+    useRef,
 } from 'react';
 import { wp, hp } from '../utils/responsive';
 import { rf } from '../utils/fonts';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import api from '../services/api';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
     View,
     Text,
@@ -14,6 +16,7 @@ import {
     ActivityIndicator,
     Alert,
     TextInput,
+    Platform,
 } from 'react-native';
 
 import { LinearGradient } from 'expo-linear-gradient';
@@ -21,375 +24,103 @@ import { useTheme } from '../contexts/ThemeContext';
 import {
     Ionicons,
 } from '@expo/vector-icons';
-
+import { StatusBar } from 'expo-status-bar';
+import { useIsFocused } from '@react-navigation/native';
 import {
     useLocalSearchParams,
     useRouter,
 } from 'expo-router';
 import { useAuth } from '../contexts/AuthContext';
 
+type Member = { user_id: string; name: string; role?: string; tag?: string; instrument?: string };
+type Entry = { attendance_id?: string; status: 'present' | 'absent' };
+type Tag = { value: string; name: string; color?: string };
+const validStatus = (v: unknown): v is Entry['status'] => v === 'present' || v === 'absent';
 export default function AttendanceMembersScreen() {
-
-    const BACKEND_URL =
-        process.env.EXPO_PUBLIC_BACKEND_URL;
-
     const router = useRouter();
+    const isFocused = useIsFocused();
     const { user } = useAuth();
-    const { theme } = useTheme();
-    const canManageAttendance =
-        user?.role === 'admin' ||
-        user?.permissions?.attendance;
-
-    const [members, setMembers] =
-        useState<any[]>([]);
-
-    const [positionTags, setPositionTags] = useState<any[]>([]);
-
-    const [filteredMembers, setFilteredMembers] =
-        useState<any[]>([]);
-
-    const [loading, setLoading] =
-        useState(false);
-    const [saving, setSaving] =
-        useState(false);
-
-    const [search, setSearch] =
-        useState('');
-
-    const [attendanceMap, setAttendanceMap] =
-        useState<any>({});
-    const hasAttendance =
-        Object.keys(attendanceMap).length > 0;
-
-    const {
-        attendanceType,
-        selectedDate,
-        editMode,
-        eventName,
-        session_id,
-    } = useLocalSearchParams();
-
-    // FETCH MEMBERS
-    const loadExistingAttendance = async () => {
-
-        try {
-
-            const AsyncStorage =
-                require('@react-native-async-storage/async-storage').default;
-
-            const token =
-                await AsyncStorage.getItem(
-                    'session_token'
-                );
-            if (!token) return;
-
-            const response = await fetch(
-                `${BACKEND_URL}/api/attendance/history-details/${session_id}`,
-                {
-                    headers: {
-                        Authorization: `Bearer ${token}`,
-                    },
-                }
-            );
-            const data = await response.json();
-
-            const map: any = {};
-
-            data.forEach((record: any) => {
-                map[record.user_id] = {
-                    attendance_id: record.attendance_id,
-                    status: record.status,
-                };
-            });
-
-            setAttendanceMap(map);
-
-        } catch (error) {
-
-            console.error(error);
-        }
-    };
-    const fetchMembers = async () => {
-
-        try {
-
-            setLoading(true);
-
-            const AsyncStorage =
-                require('@react-native-async-storage/async-storage').default;
-
-            const token =
-                await AsyncStorage.getItem(
-                    'session_token'
-                );
-            if (!token) return;
-
-            const response = await fetch(
-                `${BACKEND_URL}/api/attendance/members`,
-                {
-                    headers: {
-                        Authorization: `Bearer ${token}`,
-                    },
-                }
-            );
-            const data = await response.json();
-
-            // SORT ALPHABETICALLY
-            if (!Array.isArray(data)) {
-                return;
-            }
-
-            const sorted = data.sort(
-                (a: any, b: any) =>
-                    a.name.localeCompare(b.name)
-            );
-
-            setMembers(sorted);
-
-            setFilteredMembers(sorted);
-
-        } catch (error) {
-
-            console.error(error);
-
-        } finally {
-
-            setLoading(false);
-
-        }
-    };
-    const loadPositionTags = async () => {
-        try {
-            const token = await AsyncStorage.getItem('session_token');
-            if (!token) return;
-
-            const response = await fetch(
-                `${BACKEND_URL}/api/tags`,
-                {
-                    headers: {
-                        Authorization: `Bearer ${token}`,
-                    },
-                }
-            );
-
-            if (!response.ok) return;
-
-            const data = await response.json();
-            setPositionTags(data);
-        } catch (error) {
-            console.log('POSITION TAGS ERROR:', error);
-        }
-    };
-    const getPosition = (tag?: string) => {
-        if (!tag) return null;
-
-        return positionTags.find(
-            (position) => position.value === tag
-        );
-    };
-
+    const { theme, darkMode } = useTheme();
+    const insets = useSafeAreaInsets();
+    const canManageAttendance = user?.role === 'admin' || !!user?.permissions?.attendance;
+    const { attendanceType, selectedDate, editMode, eventName, session_id } = useLocalSearchParams<{ attendanceType: string; selectedDate: string; editMode?: string; eventName: string; session_id?: string }>();
+    const isEditMode = editMode === 'true';
+    const [members, setMembers] = useState<Member[]>([]);
+    const [positionTags, setPositionTags] = useState<Tag[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [saving, setSaving] = useState(false);
+    const [error, setError] = useState('');
+    const [uncertain, setUncertain] = useState(false);
+    const [search, setSearch] = useState('');
+    const [attendanceMap, setAttendanceMap] = useState<Record<string, Entry>>({});
+    const lock = useRef(false);
+    const submissionId = useRef(Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + '-' + Math.random().toString(36).slice(2));
+    const original = useRef<Record<string, Entry>>({});
+    const filteredMembers = members.filter(m => m.name.toLowerCase().includes(search.toLowerCase()));
+    const hasAttendance = Object.keys(attendanceMap).length > 0;
+    const getPosition = (tag?: string) => positionTags.find(p => p.value === tag);
+    const validDate = typeof selectedDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(selectedDate) && !Number.isNaN(Date.parse(selectedDate)) && new Date(selectedDate).toISOString().slice(0, 10) === selectedDate;
+    const validParams = ['practice', 'khidmat', 'duties'].includes(attendanceType) && validDate && (isEditMode ? typeof session_id === 'string' && !!session_id : typeof eventName === 'string' && !!eventName.trim());
     useEffect(() => {
-
-        if (!canManageAttendance) {
-
-            Alert.alert(
-                'Access Restricted',
-                'You do not have permission to view members.'
-            );
-
-            router.back();
-
-            return;
-        }
-
-        fetchMembers();
-        loadPositionTags();
-
-        if (editMode === 'true') {
-
-            loadExistingAttendance();
-
-        }
-
-    }, []);
-    // SEARCH
-    useEffect(() => {
-
-        const filtered = members.filter(
-            (member) =>
-                (member.name || '')
-                    .toLowerCase()
-                    .includes(search.toLowerCase())
-        );
-
-        setFilteredMembers(filtered);
-
-    }, [search, members]);
-
-    // MARK ATTENDANCE
-    const updateAttendance = (
-        userId: string,
-        status: string
-    ) => {
-
-        setAttendanceMap((prev: any) => ({
-            ...prev,
-            [userId]: {
-                attendance_id: prev[userId]?.attendance_id ?? '',
-                status,
-            },
-        }));
-    };
-
-    // SAVE ATTENDANCE
-    const saveAttendance = async () => {
-        if (saving) {
-            return;
-        }
-
-        try {
-            setSaving(true);
-
-            const AsyncStorage =
-                require('@react-native-async-storage/async-storage').default;
-
-            const token =
-                await AsyncStorage.getItem(
-                    'session_token'
-                );
-
-            if (!token) {
-
-                Alert.alert(
-                    'Error',
-                    'Please login again'
-                );
-
-                return;
-            }
-            const markedCount = members.filter(
-                member => attendanceMap[member.user_id]
-            ).length;
-
-            if (markedCount === 0) {
-
-                Alert.alert(
-                    'No Attendance Marked',
-                    'Please mark attendance for at least one member.'
-                );
-
-                return;
-            }
-
-            let records;
-            const isEditMode = editMode === 'true';
-            if (isEditMode) {
-
-                records = members.map(member => ({
-                    attendance_id: attendanceMap[member.user_id]?.attendance_id,
-                    status: attendanceMap[member.user_id]?.status || 'absent',
-                }));
-
-            } else {
-
-                records = members.map(member => ({
-                    user_id: member.user_id,
-                    status: attendanceMap[member.user_id]?.status || 'absent',
-                }));
-
-            }
-
-            const endpoint = isEditMode
-                ? `${BACKEND_URL}/api/attendance/session/${session_id}`
-                : `${BACKEND_URL}/api/attendance/bulk`;
-
-            const method = isEditMode ? 'PUT' : 'POST';
-
-            const response = await fetch(
-                endpoint,
-                {
-                    method,
-
-                    headers: {
-                        'Content-Type':
-                            'application/json',
-
-                        Authorization:
-                            `Bearer ${token}`,
-                    },
-
-                    body: JSON.stringify(
-                        isEditMode
-                            ? {
-                                records,
-                            }
-                            : {
-                                attendance_type: attendanceType,
-                                event_name: eventName,
-                                date: selectedDate,
-                                records,
-                            }
-                    )
-                }
-            );
-
-            const data =
-                await response.json();
-
-            if (response.ok) {
-
-                Alert.alert(
-                    'Success',
-                    isEditMode
-                        ? 'Attendance updated successfully'
-                        : 'Attendance saved successfully'
-                );
-
-                setAttendanceMap({});
-
+        const controller = new AbortController();
+        setLoading(true); setError(''); setMembers([]); setAttendanceMap({}); original.current = {};
+        if (!canManageAttendance || !validParams) { setError('Access restricted or invalid attendance details.'); setLoading(false); return; }
+        const load = async () => {
+            try {
+                const response = await api.get(isEditMode ? `/attendance/history-details/${encodeURIComponent(session_id!)}` : '/attendance/members', { signal: controller.signal });
+                const rows = response.data;
+                if (!Array.isArray(rows) || !rows.length || rows.some(r => typeof r.user_id !== 'string' || !r.user_id || typeof r.name !== 'string') || new Set(rows.map(r => r.user_id)).size !== rows.length) throw new Error('Invalid member records');
+                const map: Record<string, Entry> = {};
                 if (isEditMode) {
-
-                    router.replace({
-                        pathname: '/attendance-details',
-                        params: {
-                            session_id,
-                            type: attendanceType,
-                            date: selectedDate,
-                            event_name: eventName,
-                        },
-                    });
-
-                } else {
-
-                    router.replace('/attendance');
-
+                    if (rows.length >= 1000 || new Set(rows.map(r => r.attendance_id)).size !== rows.length) throw new Error('Incomplete or duplicate session');
+                    for (const r of rows) {
+                        if (!r.attendance_id || !validStatus(r.status) || r.session_id !== session_id || r.date !== selectedDate || r.attendance_type !== attendanceType) throw new Error('Invalid session records');
+                        map[r.user_id] = { attendance_id: r.attendance_id, status: r.status };
+                    }
                 }
-
-            } else {
-
-                Alert.alert(
-                    'Error',
-                    data.detail ||
-                    'Save failed'
-                );
-            }
-
-        } catch (error) {
-
-            console.error(error);
-
-            Alert.alert(
-                'Error',
-                'Attendance save failed'
-            );
-        }
-        finally {
-
-            setSaving(false);
-
-        }
+                if (controller.signal.aborted) return;
+                original.current = map; setAttendanceMap(map); setMembers([...rows].sort((a, b) => a.name.localeCompare(b.name)));
+                // Optional current metadata never determines the historical roster.
+                void Promise.allSettled([api.get('/tags', { signal: controller.signal }), ...(isEditMode ? [api.get('/attendance/members', { signal: controller.signal })] : [])]).then(results => {
+                    if (controller.signal.aborted) return;
+                    const tags = results[0]; if (tags.status === 'fulfilled' && Array.isArray(tags.value.data)) setPositionTags(tags.value.data);
+                    const roster = results[1]; if (roster?.status === 'fulfilled' && Array.isArray(roster.value.data)) {
+                        const current = new Map<string, Member>(roster.value.data.map((m: Member) => [m.user_id, m]));
+                        setMembers(old => old.map(m => ({ ...m, tag: current.get(m.user_id)?.tag, instrument: current.get(m.user_id)?.instrument })));
+                    }
+                });
+            } catch { if (!controller.signal.aborted) setError('Could not load complete attendance records. Go back and reopen this page.'); }
+            finally { if (!controller.signal.aborted) setLoading(false); }
+        };
+        void load(); return () => controller.abort();
+    }, [canManageAttendance, validParams, isEditMode, session_id, selectedDate, attendanceType, user?.user_id]);
+    const updateAttendance = (userId: string, status: Entry['status']) => {
+        if (lock.current || loading || error || uncertain || !canManageAttendance) return;
+        setAttendanceMap(prev => ({ ...prev, [userId]: { ...prev[userId], status } }));
     };
-
+    const saveAttendance = () => {
+        if (lock.current || loading || error || uncertain || !canManageAttendance || !validParams || !hasAttendance) return;
+        const records = isEditMode ? members.filter(m => attendanceMap[m.user_id]?.status !== original.current[m.user_id]?.status).map(m => ({ attendance_id: original.current[m.user_id].attendance_id, status: attendanceMap[m.user_id].status })) : members.map(m => ({ user_id: m.user_id, status: attendanceMap[m.user_id]?.status || 'absent' }));
+        if (!records.length) { Alert.alert('No changes', 'No attendance statuses have changed.'); return; }
+        const unmarked = members.filter(m => !attendanceMap[m.user_id]).length;
+        const message = isEditMode ? `Update ${records.length} existing records?` : `Save ${members.length} records for ${selectedDate}? ${unmarked} unmarked members will be absent. Check that this event has not already been saved.`;
+        const submit = async () => {
+            if (lock.current) return;
+            lock.current = true; setSaving(true);
+            try {
+                const response = isEditMode ? await api.put(`/attendance/session/${encodeURIComponent(session_id!)}`, { records }) : await api.post('/attendance/bulk', { attendance_type: attendanceType, event_name: eventName, date: selectedDate, records, submission_id: submissionId.current });
+                if ((isEditMode ? response.data?.updated_count : response.data?.saved_count) !== records.length || (!isEditMode && !response.data?.session_id)) throw new Error('Incomplete response');
+                Alert.alert('Success', isEditMode ? 'Attendance updated successfully' : 'Attendance saved successfully');
+                if (isEditMode) router.replace({ pathname: '/attendance-details', params: { session_id: session_id!, type: attendanceType, date: selectedDate, event_name: eventName || '' } });
+                else router.replace('/(tabs)/attendance');
+            } catch {
+                setUncertain(true);
+                Alert.alert('Save not confirmed', 'Some records may already have been saved. Check Attendance History before attempting another submission.');
+            } finally { setSaving(false); lock.current = false; }
+        };
+        if (Platform.OS === 'web') { if (globalThis.confirm(message)) void submit(); }
+        else Alert.alert('Confirm attendance', message, [{ text: 'Cancel', style: 'cancel' }, { text: 'Save', onPress: () => void submit() }]);
+    };
 
     return (
 
@@ -399,11 +130,12 @@ export default function AttendanceMembersScreen() {
                 { backgroundColor: theme.background },
             ]}
         >
+            {isFocused && <StatusBar style="light" />}
 
             {/* HEADER */}
             <LinearGradient
                 colors={['#2B145A', '#5B3DF5']}
-                style={styles.header}
+                style={[styles.header, { paddingTop: insets.top + 16 }]}
             >
 
                 <View style={styles.headerTop}>
@@ -411,6 +143,7 @@ export default function AttendanceMembersScreen() {
                     <TouchableOpacity
                         activeOpacity={0.8}
                         style={styles.backButton}
+                        disabled={saving}
                         onPress={() => router.back()}
                     >
 
@@ -483,7 +216,7 @@ export default function AttendanceMembersScreen() {
                 <Ionicons
                     name="bookmark-outline"
                     size={22}
-                    color="#5B3DF5"
+                    color={theme.accent}
                 />
 
                 <View style={{ marginLeft: 12, flex: 1 }}>
@@ -506,7 +239,12 @@ export default function AttendanceMembersScreen() {
                         {eventName}
                     </Text>
 
-                    <Text style={styles.eventInfoDate}>
+                    <Text
+                        style={[
+                            styles.eventInfoDate,
+                            { color: theme.accent },
+                        ]}
+                    >
                         {selectedDate}
                     </Text>
 
@@ -517,7 +255,7 @@ export default function AttendanceMembersScreen() {
             {/* MEMBERS */}
             <ScrollView
                 contentContainerStyle={{
-                    paddingBottom: 30,
+                    paddingBottom: 30 + insets.bottom,
                 }}
             >
                 {loading ? (
@@ -530,6 +268,8 @@ export default function AttendanceMembersScreen() {
                         }}
                     />
 
+                ) : error ? (
+                    <Text style={{ color: theme.danger, padding: 18 }}>{error}</Text>
                 ) : (
 
                     <>
@@ -543,6 +283,7 @@ export default function AttendanceMembersScreen() {
                                         styles.memberCard,
                                         {
                                             backgroundColor: theme.card,
+                                            elevation: darkMode ? 0 : 4,
                                             borderColor: theme.border,
                                         },
                                     ]}
@@ -593,13 +334,13 @@ export default function AttendanceMembersScreen() {
 
                                         <TouchableOpacity
 
-                                            disabled={!canManageAttendance}
+                                            disabled={!canManageAttendance || saving || uncertain}
 
                                             style={[
                                                 styles.statusButton,
                                                 attendanceMap[member.user_id]?.status === 'present'
                                                     ? styles.presentBtn
-                                                    : styles.inactiveBtn,
+                                                    : [styles.inactiveBtn, { backgroundColor: theme.iconBackground }],
 
                                                 !canManageAttendance && {
                                                     opacity: 0.55,
@@ -632,7 +373,7 @@ export default function AttendanceMembersScreen() {
 
                                             <Text
                                                 style={[
-                                                    styles.statusText,
+                                                    styles.statusText, { color: theme.subtitle },
                                                     attendanceMap[member.user_id]?.status === 'present' && {
                                                         color: '#fff',
                                                     },
@@ -645,13 +386,13 @@ export default function AttendanceMembersScreen() {
 
                                         <TouchableOpacity
 
-                                            disabled={!canManageAttendance}
+                                            disabled={!canManageAttendance || saving || uncertain}
 
                                             style={[
                                                 styles.statusButton,
                                                 attendanceMap[member.user_id]?.status === 'absent'
                                                     ? styles.absentBtn
-                                                    : styles.inactiveBtn,
+                                                    : [styles.inactiveBtn, { backgroundColor: theme.iconBackground }],
 
                                                 !canManageAttendance && {
                                                     opacity: 0.55,
@@ -684,7 +425,7 @@ export default function AttendanceMembersScreen() {
 
                                             <Text
                                                 style={[
-                                                    styles.statusText,
+                                                    styles.statusText, { color: theme.subtitle },
                                                     attendanceMap[member.user_id]?.status === 'absent' && {
                                                         color: '#fff',
                                                     },
@@ -721,7 +462,7 @@ export default function AttendanceMembersScreen() {
                                     style={{
                                         fontSize: 20,
                                         fontWeight: '700',
-                                        color: '#16162E',
+                                        color: theme.title,
                                         marginTop: 12,
                                     }}
                                 >
@@ -730,7 +471,7 @@ export default function AttendanceMembersScreen() {
 
                                 <Text
                                     style={{
-                                        color: '#777',
+                                        color: theme.subtitle,
                                         marginTop: 6,
                                     }}
                                 >
@@ -749,32 +490,42 @@ export default function AttendanceMembersScreen() {
                     style={{
                         marginHorizontal: 18,
                         marginTop: 20,
-                        backgroundColor: '#fff',
+                        backgroundColor: theme.card,
                         borderRadius: 18,
                         padding: 16,
+                        gap: 4,
                     }}
                 >
-                    <Text>
+                    <Text style={{ color: theme.title }}>
                         Present: {
                             Object.values(attendanceMap)
-                                .filter((v: any) => v.status === 'present')
+                                .filter(v => v.status === 'present')
                                 .length
                         }
                     </Text>
 
-                    <Text>
+                    <Text style={{ color: theme.title }}>
                         Absent: {
                             Object.values(attendanceMap)
-                                .filter((v: any) => v.status === 'absent')
+                                .filter(v => v.status === 'absent')
                                 .length
                         }
                     </Text>
+
+                    <Text style={{ color: theme.accent }}>
+                        Unmarked: {
+                            members.filter(
+                                member => !attendanceMap[member.user_id]
+                            ).length
+                        }
+                    </Text>
                 </View>
+                {uncertain && <Text style={{ color: theme.danger, padding: 18 }}>Save not confirmed. Check Attendance History before retrying.</Text>}
                 <TouchableOpacity
 
                     disabled={
                         !canManageAttendance ||
-                        saving ||
+                        saving || loading || !!error || uncertain ||
                         !hasAttendance
                     }
 
@@ -782,7 +533,7 @@ export default function AttendanceMembersScreen() {
                         styles.saveButton,
                         (
                             !canManageAttendance ||
-                            saving ||
+                            saving || loading || !!error || uncertain ||
                             !hasAttendance
                         ) && {
                             opacity: 0.55,
@@ -855,7 +606,7 @@ const styles = StyleSheet.create({
     },
 
     title: {
-        fontSize: 30,
+        fontSize: rf(26),
         fontWeight: '800',
         color: '#fff',
     },
@@ -871,15 +622,12 @@ const styles = StyleSheet.create({
         marginHorizontal: 18,
         marginTop: 20,
         backgroundColor: '#fff',
-
         borderRadius: 18,
-
+        borderWidth: 1,
         paddingHorizontal: 16,
-        height: 58,
-
+        minHeight: 58,
         flexDirection: 'row',
         alignItems: 'center',
-
         gap: 10,
     },
 
@@ -952,15 +700,13 @@ const styles = StyleSheet.create({
 
     statusButton: {
         flex: 1,
-
         flexDirection: 'row',
-
         alignItems: 'center',
-
         justifyContent: 'center',
-
-        height: 46,
-
+        minHeight: 46,
+        paddingVertical: 10,
+        paddingHorizontal: 6,
+        gap: 6,
         borderRadius: 14,
     },
 
@@ -969,18 +715,19 @@ const styles = StyleSheet.create({
     },
 
     presentBtn: {
-        backgroundColor: '#37C978',
+        backgroundColor: '#16803D',
     },
 
     absentBtn: {
-        backgroundColor: '#FF5B5B',
+        backgroundColor: '#DC2626',
     },
 
     statusText: {
-        color: '#878787',
-        fontSize: 13,
-        fontWeight: '700',
-        marginLeft: 4,
+        fontSize: rf(14),
+        fontWeight: '600',
+        textAlign: 'center',
+        includeFontPadding: false,
+        flexShrink: 1,
     },
 
     saveButton: {
@@ -990,7 +737,7 @@ const styles = StyleSheet.create({
     },
 
     saveGradient: {
-        height: 58,
+        minHeight: 58,
         borderRadius: 18,
 
         justifyContent: 'center',

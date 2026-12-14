@@ -1,116 +1,52 @@
-import { wp, hp } from '../utils/responsive';
-import { rf } from '../utils/fonts';
-import { useEffect } from 'react';
-import {
-  Image,
-  StyleSheet,
-  ActivityIndicator,
-  Text,
-  View,
-} from 'react-native';
+import { useEffect, useRef } from 'react';
+import { Image, StyleSheet, ActivityIndicator, Text, View, useWindowDimensions } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
 import { useRouter } from 'expo-router';
 import { useAuth } from '../contexts/AuthContext';
+import { rf } from '../utils/fonts';
 
 export default function SplashScreen() {
   const router = useRouter();
   const { user, loading, isAuthenticated } = useAuth();
+  const redirected = useRef(false);
+  const { width, height } = useWindowDimensions();
+  const logoSize = Math.min(width * 0.45, height * 0.32, 240);
 
   useEffect(() => {
+    if (loading || redirected.current) return;
+    redirected.current = true;
+    router.replace(isAuthenticated && user ? '/(tabs)/home' : '/login');
+  }, [loading, isAuthenticated, user, router]);
 
-    console.log('SPLASH');
-
-    console.log('loading:', loading);
-
-    console.log(
-      'isAuthenticated:',
-      isAuthenticated
-    );
-
-    console.log('user:', user);
-
-    if (!loading) {
-      if (isAuthenticated && user) {
-        console.log('GO HOME');
-
-        router.replace('/(tabs)/home');
-      } else {
-        console.log('GO LOGIN');
-
-        router.replace('/login');
-      }
-    }
-
-  }, [loading, isAuthenticated, user]);
   return (
     <SafeAreaView style={styles.container}>
-      <Image
-        source={require('../assets/logo/vajihi-scout-logo.png')}
-        style={styles.logo}
-        resizeMode="contain"
-      />
-      <ActivityIndicator
-        size="large"
-        color="#5B4FCE"
-        style={styles.loader}
-      />
-
+      <StatusBar style="light" />
+      <View style={styles.content}>
+        <Image
+          source={require('../assets/logo/vajihi-scout-logo.png')}
+          style={{ width: logoSize, height: logoSize }}
+          resizeMode="contain"
+          accessibilityLabel="Vajihi Scout Mumbra logo"
+        />
+        <ActivityIndicator size="large" color="#B5A8FF" style={styles.loader} accessibilityLabel="Loading application" />
+      </View>
       <View style={styles.footer}>
-        <Text style={styles.footerText}>
-          Developed by
-        </Text>
-
-        <Text style={styles.footerName}>
-          Mustafa Balasinorwala & Mansoor Kholkha
-        </Text>
-
-        <Text style={styles.footerCopyright}>
-          © 2026 Vajihi Scout Mumbra
-        </Text>
-
-        <Text style={styles.footerCopyright}>
-          All Rights Reserved
-        </Text>
+        <Text style={styles.footerText}>Developed by</Text>
+        <Text style={styles.footerName}>Mustafa Balasinorwala &amp; Mansoor Kholkha</Text>
+        <Text style={styles.footerCopyright}>© 2026 Vajihi Scout Mumbra</Text>
+        <Text style={styles.footerCopyright}>All Rights Reserved</Text>
       </View>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#1a1a2e',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  logo: {
-    width: wp(45),
-    height: wp(45),
-  },
-  loader: {
-    marginTop: hp(2),
-  },
-  footer: {
-    position: 'absolute',
-    bottom: hp(4),
-    alignItems: 'center',
-  },
-
-  footerText: {
-    color: 'rgba(255,255,255,0.6)',
-    fontSize: rf(11),
-  },
-
-  footerName: {
-    color: 'rgba(255,255,255,0.85)',
-    fontSize: rf(12),
-    fontWeight: '600',
-    marginTop: 2,
-  },
-
-  footerCopyright: {
-    color: 'rgba(255,255,255,0.5)',
-    fontSize: rf(10),
-    marginTop: 2,
-  },
+  container: { flex: 1, backgroundColor: '#1a1a2e', paddingHorizontal: 20 },
+  content: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  loader: { marginTop: 16 },
+  footer: { alignItems: 'center', paddingTop: 12, paddingBottom: 24 },
+  footerText: { color: 'rgba(255,255,255,0.7)', fontSize: rf(11), textAlign: 'center' },
+  footerName: { color: 'rgba(255,255,255,0.9)', fontSize: rf(12), fontWeight: '600', marginTop: 2, textAlign: 'center' },
+  footerCopyright: { color: 'rgba(255,255,255,0.65)', fontSize: rf(10), marginTop: 2, textAlign: 'center' },
 });

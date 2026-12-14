@@ -1,206 +1,81 @@
-import React, {
-    useEffect,
-    useState,
-} from 'react';
-import {
-    View,
-    Text,
-    StyleSheet,
-    ScrollView,
-    TouchableOpacity,
-    ActivityIndicator,
-    Alert,
-    StatusBar,
-} from 'react-native';
-
-import AsyncStorage from '@react-native-async-storage/async-storage';
-
-import {
-    useLocalSearchParams,
-    useRouter,
-} from 'expo-router';
+import React, { useCallback, useRef, useState } from 'react';
+import { View, Text, StyleSheet, ScrollView, TouchableOpacity, ActivityIndicator, Alert, Platform } from 'react-native';
+import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
 import { useTheme } from '../contexts/ThemeContext';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../contexts/AuthContext';
-export default function AttendanceDetailsScreen() {
+import api from '../services/api';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useIsFocused } from '@react-navigation/native';
+import { StatusBar } from 'expo-status-bar';
+import { rf } from '../utils/fonts';
 
+type RecordRow = { attendance_id: string; session_id: string; attendance_type: string; date: string; event_name?: string; name: string; status: 'present' | 'absent' };
+export default function AttendanceDetailsScreen() {
     const router = useRouter();
     const { user } = useAuth();
-    const { theme } = useTheme();
-
-    const {
-        session_id,
-        type,
-        date,
-        event_name,
-    } = useLocalSearchParams();
-    const canManageAttendance =
-        user?.role === 'admin' ||
-        user?.permissions?.attendance;
-    const formattedDate =
-        new Date(String(date))
-            .toLocaleDateString('en-IN', {
-                day: 'numeric',
-                month: 'long',
-                year: 'numeric',
-            });
-
-    const isAdmin =
-        user?.role === 'admin';
-
-    const [records, setRecords] =
-        useState<any[]>([]);
-
-    const [loading, setLoading] =
-        useState(true);
-
-    useEffect(() => {
-
-        loadAttendanceDetails();
-
-    }, []);
-
-    const loadAttendanceDetails = async () => {
-
-        try {
-
-            const token = await AsyncStorage.getItem('session_token');
-            if (!token) return;
-
-            const response = await fetch(
-                `${process.env.EXPO_PUBLIC_BACKEND_URL}/api/attendance/history-details/${session_id}`,
-                {
-                    headers: {
-                        Authorization: `Bearer ${token}`,
-                    },
-                }
-            );
-
-            const data = await response.json();
-
-            if (!response.ok) {
-                Alert.alert(
-                    'Error',
-                    data.detail || 'Failed to load attendance'
-                );
-                return;
-            }
-
-            setRecords(data);
-
-        } catch (error) {
-
-            console.log(
-                'ATTENDANCE DETAILS ERROR:',
-                error
-            );
-
-        } finally {
-
-            setLoading(false);
-        }
-    };
-
-    const presentMembers =
-        records.filter(
-            (r) => r.status === 'present'
-        );
-
-    const absentMembers =
-        records.filter(
-            (r) => r.status === 'absent'
-        );
-
+    const { theme, darkMode } = useTheme();
+    const insets = useSafeAreaInsets();
+    const isFocused = useIsFocused();
+    const { session_id, type, date, event_name } = useLocalSearchParams<{ session_id: string; type: string; date: string; event_name: string }>();
+    const valid = typeof session_id === 'string' && !!session_id && typeof type === 'string' && ['practice', 'khidmat', 'duties'].includes(type);
+    const canManageAttendance = user?.role === 'admin' || !!user?.permissions?.attendance;
+    const isAdmin = user?.role === 'admin';
+    const [records, setRecords] = useState<RecordRow[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState('');
+    const [deleting, setDeleting] = useState(false);
+    const [uncertain, setUncertain] = useState(false);
+    const lock = useRef(false);
+    const actual = records[0];
+    const formattedDate = new Date((actual?.date || date) + 'T00:00:00Z').toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+    useFocusEffect(useCallback(() => {
+        const controller = new AbortController(); setLoading(true); setError(''); setRecords([]);
+        const load = async () => {
+            try {
+                if (!valid || !user?.user_id) throw new Error('Invalid session');
+                const { data } = await api.get(`/attendance/history-details/${encodeURIComponent(session_id)}`, { signal: controller.signal });
+                if (!Array.isArray(data) || !data.length || data.some(r => !r.attendance_id || r.session_id !== session_id || r.attendance_type !== type || r.date !== data[0].date || r.event_name !== data[0].event_name || !['present', 'absent'].includes(r.status) || typeof r.name !== 'string') || new Set(data.map(r => r.attendance_id)).size !== data.length) throw new Error('Invalid session records');
+                if (!controller.signal.aborted) setRecords(data);
+            } catch { if (!controller.signal.aborted) setError('Unable to load attendance session. Go back and reopen it.'); }
+            finally { if (!controller.signal.aborted) setLoading(false); }
+        }; void load(); return () => controller.abort();
+    }, [session_id, type, valid, user?.user_id]));
+    const presentMembers = records.filter(r => r.status === 'present');
+    const absentMembers = records.filter(r => r.status === 'absent');
     const deleteSession = () => {
-
-        Alert.alert(
-            'Delete Attendance',
-            'Delete this entire attendance session?',
-            [
-                {
-                    text: 'Cancel',
-                    style: 'cancel',
-                },
-                {
-                    text: 'Delete',
-                    style: 'destructive',
-                    onPress: async () => {
-
-                        try {
-
-                            const token = await AsyncStorage.getItem('session_token');
-                            if (!token) return;
-
-                            const response = await fetch(
-                                `${process.env.EXPO_PUBLIC_BACKEND_URL}/api/attendance/session/${session_id}`,
-                                {
-                                    method: 'DELETE',
-                                    headers: {
-                                        Authorization: `Bearer ${token}`,
-                                    },
-                                }
-                            );
-                            const data = await response.json();
-
-                            if (!response.ok) {
-                                Alert.alert(
-                                    'Error',
-                                    data.detail || 'Unable to delete attendance'
-                                );
-                                return;
-                            }
-
-                            Alert.alert(
-                                'Success',
-                                data.message
-                            );
-
-                            router.replace(
-                                `/attendance-history?type=${type}`
-                            );
-
-                        } catch (error) {
-
-                            console.error(error)
-                            Alert.alert(
-                                'Error',
-                                'Unable to delete attendance'
-                            );
-                        }
-                    },
-                },
-            ]
-        );
+        if (!isAdmin || !actual || loading || error || uncertain || lock.current) return;
+        const message = `Permanently delete ${actual.event_name || type} on ${actual.date} and all its attendance records? This cannot be undone.`;
+        const submit = async () => {
+            if (lock.current) return; lock.current = true; setDeleting(true);
+            try {
+                const { data } = await api.delete(`/attendance/session/${encodeURIComponent(session_id)}`);
+                if (data?.message !== 'Attendance session deleted') throw new Error('Unconfirmed deletion');
+                router.back();
+            } catch { setUncertain(true); Alert.alert('Deletion not confirmed', 'Check attendance history before attempting another deletion.'); }
+            finally { lock.current = false; setDeleting(false); }
+        };
+        if (Platform.OS === 'web') { if (globalThis.confirm(message)) void submit(); }
+        else Alert.alert('Delete Attendance', message, [{ text: 'Cancel', style: 'cancel' }, { text: 'Delete', style: 'destructive', onPress: () => void submit() }]);
     };
-
     return (
 
         <View style={[styles.container, { backgroundColor: theme.background }]}>
-            <StatusBar
-                translucent
-                backgroundColor="transparent"
-                barStyle="light-content"
-            />
+            {isFocused && <StatusBar style="light" />}
 
             <LinearGradient
                 colors={['#2B145A', '#5B3DF5']}
-                style={styles.header}
+                style={[styles.header, { paddingTop: insets.top + 16 }]}
             >
 
                 <View style={styles.headerTop}>
 
                     <TouchableOpacity
                         activeOpacity={0.8}
+                        disabled={deleting}
                         style={styles.backButton}
-                        onPress={() =>
-                            router.replace({
-                                pathname: "/attendance-history",
-                                params: {
-                                    type,
-                                },
-                            })
-                        }
+                        onPress={() => router.back()}
                     >
                         <Ionicons
                             name="arrow-back"
@@ -209,22 +84,20 @@ export default function AttendanceDetailsScreen() {
                         />
                     </TouchableOpacity>
 
-                    <View>
+                    <View style={{ flex: 1, minWidth: 0 }}>
 
                         <Text
                             style={styles.headerTitle}
-                            allowFontScaling={false}
                         >
                             Attendance Details
                         </Text>
 
                         <Text
                             style={styles.headerSubtitle}
-                            allowFontScaling={false}
-                            numberOfLines={1}
+
                         >
                             {type} • {formattedDate}
-                            {event_name ? ` • ${event_name}` : ''}
+                            {(actual?.event_name || event_name) ? ` • ${actual?.event_name || event_name}` : ''}
                         </Text>
                     </View>
 
@@ -241,12 +114,13 @@ export default function AttendanceDetailsScreen() {
                     />
                 </View>
 
-            ) : (
+            ) : error ? <View style={styles.loaderContainer}><Text style={{ color: theme.danger, padding: 20, textAlign: "center" }}>{error}</Text></View> : (
 
                 <ScrollView
                     contentContainerStyle={{
                         padding: 20,
-                        paddingBottom: 40,
+                        paddingBottom: 40 + insets.bottom,
+                        width: "100%", maxWidth: 760, alignSelf: "center",
                     }}
                 >
 
@@ -255,7 +129,7 @@ export default function AttendanceDetailsScreen() {
                             styles.sectionCard,
                             {
                                 backgroundColor: theme.card,
-                                borderColor: theme.border,
+                                borderColor: theme.border, elevation: darkMode ? 0 : 4, shadowOpacity: darkMode ? 0 : 0.08,
                             },
                         ]}
                     >
@@ -264,26 +138,24 @@ export default function AttendanceDetailsScreen() {
                             style={[
                                 styles.sectionTitle,
                                 { color: theme.title },
-                            ]}
-                            allowFontScaling={false}>
+                            ]}>
                             Present Members ({presentMembers.length})
                         </Text>
 
                         {presentMembers.length === 0 ? (
 
                             <Text
-                                style={styles.emptyText}
-                                allowFontScaling={false}
+                                style={[styles.emptyText, { color: theme.subtitle }]}
                             >
                                 No present members found
                             </Text>
 
                         ) : (
 
-                            presentMembers.map((member, index) => (
+                            presentMembers.map((member) => (
 
                                 <View
-                                    key={`${member.its_no || member.name}-${index}`}
+                                    key={member.attendance_id}
                                     style={styles.memberRow}
                                 >
 
@@ -294,8 +166,6 @@ export default function AttendanceDetailsScreen() {
                                             styles.memberName,
                                             { color: theme.title },
                                         ]}
-                                        numberOfLines={1}
-                                        allowFontScaling={false}
                                     >
                                         {member.name}
                                     </Text>
@@ -313,7 +183,7 @@ export default function AttendanceDetailsScreen() {
                             styles.sectionCard,
                             {
                                 backgroundColor: theme.card,
-                                borderColor: theme.border,
+                                borderColor: theme.border, elevation: darkMode ? 0 : 4, shadowOpacity: darkMode ? 0 : 0.08,
                             },
                         ]}
                     >
@@ -323,7 +193,6 @@ export default function AttendanceDetailsScreen() {
                                 styles.sectionTitle,
                                 { color: theme.title },
                             ]}
-                            allowFontScaling={false}
                         >
                             Absent Members ({absentMembers.length})
                         </Text>
@@ -335,17 +204,16 @@ export default function AttendanceDetailsScreen() {
                                     styles.emptyText,
                                     { color: theme.subtitle },
                                 ]}
-                                allowFontScaling={false}
                             >
                                 No absent members found
                             </Text>
 
                         ) : (
 
-                            absentMembers.map((member, index) => (
+                            absentMembers.map((member) => (
 
                                 <View
-                                    key={`${member.its_no || member.name}-${index}`}
+                                    key={member.attendance_id}
                                     style={styles.memberRow}
                                 >
 
@@ -356,8 +224,6 @@ export default function AttendanceDetailsScreen() {
                                             styles.memberName,
                                             { color: theme.title },
                                         ]}
-                                        numberOfLines={1}
-                                        allowFontScaling={false}
                                     >
                                         {member.name}
                                     </Text>
@@ -369,17 +235,20 @@ export default function AttendanceDetailsScreen() {
                         )}
 
                     </View>
-                    {canManageAttendance && (
+                    {uncertain && <Text style={{ color: theme.danger }}>Deletion not confirmed. Check history before retrying.</Text>}
+                    {records.length >= 1000 && <Text style={{ color: theme.warning }}>Session may be incomplete. Editing and deletion disabled.</Text>}
+                    {canManageAttendance && actual && records.length < 1000 && !uncertain && (
 
                         <TouchableOpacity
                             style={styles.editButton}
+                            disabled={deleting}
                             onPress={() =>
                                 router.push({
                                     pathname: '/attendance-members',
                                     params: {
-                                        attendanceType: type,
-                                        selectedDate: date,
-                                        eventName: event_name,
+                                        attendanceType: actual.attendance_type,
+                                        selectedDate: actual.date,
+                                        eventName: actual.event_name || "",
                                         session_id: session_id,
                                         editMode: 'true',
                                     },
@@ -387,24 +256,23 @@ export default function AttendanceDetailsScreen() {
                             }
                         >
 
-                            <Text style={styles.editButtonText}
-                                allowFontScaling={false}>
+                            <Text style={styles.editButtonText}>
                                 Edit Attendance
                             </Text>
 
                         </TouchableOpacity>
 
                     )}
-                    {isAdmin && (
+                    {isAdmin && actual && records.length < 1000 && !uncertain && (
 
                         <TouchableOpacity
                             style={styles.deleteButton}
                             onPress={deleteSession}
+                            disabled={deleting}
                         >
 
-                            <Text style={styles.deleteButtonText}
-                                allowFontScaling={false}>
-                                Delete Session
+                            <Text style={styles.deleteButtonText}>
+                                {deleting ? "Deleting..." : "Delete Session"}
                             </Text>
 
                         </TouchableOpacity>
@@ -426,8 +294,9 @@ const styles = StyleSheet.create({
     },
 
     header: {
-        paddingTop: 80,
+        paddingTop: 16,
         paddingBottom: 40,
+        width: "100%", maxWidth: 760, alignSelf: "center",
         paddingHorizontal: 24,
 
         borderBottomLeftRadius: 34,
@@ -454,7 +323,7 @@ const styles = StyleSheet.create({
     },
 
     headerTitle: {
-        fontSize: 30,
+        fontSize: rf(26),
         fontWeight: '800',
         color: '#fff',
     },
@@ -536,7 +405,7 @@ const styles = StyleSheet.create({
 
     editButton: {
         backgroundColor: '#5B3DF5',
-        height: 56,
+        minHeight: 56,
         borderRadius: 18,
 
         justifyContent: 'center',
@@ -552,9 +421,9 @@ const styles = StyleSheet.create({
     },
 
     deleteButton: {
-        backgroundColor: '#FF5B5B',
+        backgroundColor: '#B91C1C',
 
-        height: 56,
+        minHeight: 56,
 
         borderRadius: 18,
 

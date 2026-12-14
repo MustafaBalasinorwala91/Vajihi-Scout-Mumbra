@@ -1,8 +1,7 @@
-import { Dimensions } from 'react-native';
 import { wp, hp } from '../../utils/responsive';
 import { rf } from '../../utils/fonts';
 import api from '../../services/api';
-import { useEffect, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -13,10 +12,12 @@ import {
 } from 'react-native';
 
 import { LinearGradient } from 'expo-linear-gradient';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../contexts/ThemeContext';
-import { useRouter } from 'expo-router';
+import { useRouter, useFocusEffect } from 'expo-router';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
+import { useIsFocused } from '@react-navigation/native';
 import { useAuth } from '../../contexts/AuthContext';
 import NotificationBell from '../../components/common/NotificationBell';
 import AttendanceTab from '../../components/attendance/AttendanceTab';
@@ -46,179 +47,55 @@ const EVENT_OPTIONS = {
 };
 export default function AttendanceScreen() {
 
-  const SCREEN_WIDTH = Dimensions.get('window').width;
-
-  const CALENDAR_PADDING = 32;
-  const CELL_SIZE =
-    Math.floor((SCREEN_WIDTH - 68) / 7);
   const router = useRouter();
+  const focused = useIsFocused();
   const { user } = useAuth();
   const { theme } = useTheme();
-
-  const [attendanceType, setAttendanceType] =
-    useState('practice');
-  const [eventName, setEventName] =
-    useState('Normal Practice');
-
-  useEffect(() => {
-    setEventName(
-      EVENT_OPTIONS[
-      attendanceType as keyof typeof EVENT_OPTIONS
-      ][0]
-    );
-  }, [attendanceType]);
-
-  const [selectedDate, setSelectedDate] =
-    useState(
-      new Date().toISOString().split('T')[0]
-    );
-  const [markedDates, setMarkedDates] = useState<any[]>([]);
-  const canManageAttendance =
-    user?.role === 'admin' ||
-    user?.permissions?.attendance;
-  useEffect(() => {
-
-    if (!user) return;
-
-    loadAttendanceDates();
-
-    loadAttendanceStats();
-
-  }, [
-    user,
-    attendanceType,
-    canManageAttendance
-  ]);
-
-  const [refreshing, setRefreshing] =
-    useState(false);
-
-  const [stats, setStats] = useState({
-    total: 0,
-    present: 0,
-    absent: 0,
-    percentage: 0,
-  });
-
-  const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
-
-  const loadAttendanceDates = async () => {
-
-    const token =
-      await AsyncStorage.getItem(
-        'session_token'
-      );
-
-    if (!token) return;
-
-    try {
-
-      const response = await api.get(
-        `${BACKEND_URL}/api/attendance/dates/${attendanceType.toLowerCase()}`
-      );
-
-      setMarkedDates(response.data);
-
-    } catch (error) {
-
-      console.error(error);
-
-    }
-
+  const [attendanceType, setAttendanceType] = useState<keyof typeof EVENT_OPTIONS>('practice');
+  const [eventName, setEventName] = useState('Normal Practice');
+  const selectType = (type: keyof typeof EVENT_OPTIONS) => {
+    setAttendanceType(type);
+    setEventName(EVENT_OPTIONS[type][0]);
   };
-  const loadAttendanceStats = async () => {
-
-    const token =
-      await AsyncStorage.getItem(
-        'session_token'
-      );
-
-    if (!token) return;
-
-    try {
-
-      // MEMBER
-      if (user?.role !== 'admin') {
-
-        const response = await api.get(
-          `${BACKEND_URL}/api/attendance/my-stats/${attendanceType}`
-        );
-
-        setStats(response.data);
-
-        return;
-      }
-
-      const response = await api.get(
-        `${BACKEND_URL}/api/attendance/overall-stats/${attendanceType}`
-      );
-
-      setStats({
-        total: response.data.sessions,
-        present: response.data.present,
-        absent: response.data.absent,
-        percentage: response.data.percentage,
-      });
-    } catch (error: any) {
-
-      console.log(
-        'STATUS:',
-        error?.response?.status
-      );
-
-      console.log(
-        'DATA:',
-        error?.response?.data
-      );
-
-      console.log(
-        'TOKEN:',
-        await AsyncStorage.getItem('session_token')
-      );
-
-    }
-
-  };
-  const onRefresh = async () => {
-
+  const [selectedDate, setSelectedDate] = useState(() => new Date(Date.now() + 19800000).toISOString().slice(0, 10));
+  const [currentDate, setCurrentDate] = useState(() => new Date(Number(selectedDate.slice(0, 4)), Number(selectedDate.slice(5, 7)) - 1, 1));
+  const [calendarWidth, setCalendarWidth] = useState(0);
+  const CELL_SIZE = Math.min(48, Math.max(0, Math.floor(calendarWidth / 7) - 4));
+  const canManageAttendance = user?.role === 'admin' || !!user?.permissions?.attendance;
+  // Preserve existing backend calendar scope until its permission contract is updated.
+  const overall = user?.role === 'admin';
+  type Mark = { date: string; presentCount?: number; absentCount?: number; present?: boolean; absent?: boolean };
+  type Stats = { total: number; present: number; absent: number; percentage: number };
+  const scope = `${user?.user_id ?? ''}:${attendanceType}:${overall}`;
+  const [data, setData] = useState<{ scope: string; dates: Mark[]; stats: Stats | null; failed: boolean }>({ scope: '', dates: [], stats: null, failed: false });
+  const [refreshing, setRefreshing] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  const markedDates = data.scope === scope ? data.dates : [];
+  const stats = data.scope === scope ? data.stats : null;
+  const load = useCallback(async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    if (!user?.user_id) { setRefreshing(false); return; }
     setRefreshing(true);
-
-    await loadAttendanceDates();
-
-    await loadAttendanceStats();
-
+    const options = { signal: controller.signal };
+    const [dates, totals] = await Promise.allSettled([
+      api.get(`/attendance/dates/${attendanceType}`, options),
+      api.get(`/attendance/${overall ? 'overall-stats' : 'my-stats'}/${attendanceType}`, options),
+    ]);
+    if (controller.signal.aborted) return;
+    const raw = totals.status === 'fulfilled' ? totals.value.data : null;
+    const values = raw ? { total: overall ? raw.sessions : raw.total, present: raw.present, absent: raw.absent, percentage: raw.percentage } : null;
+    const valid = values && Object.values(values).every(v => typeof v === 'number' && Number.isFinite(v));
+    const validDates = dates.status === 'fulfilled' && Array.isArray(dates.value.data);
+    setData({ scope, dates: validDates && dates.status === 'fulfilled' ? dates.value.data : [], stats: valid ? values : null, failed: !valid || !validDates });
     setRefreshing(false);
-  };
-  const [currentDate, setCurrentDate] =
-    useState(new Date());
-
-  const currentMonth =
-    currentDate.getMonth();
-
-  const currentYear =
-    currentDate.getFullYear();
-
-  const goToPreviousMonth = () => {
-
-    const newDate = new Date(currentDate);
-
-    newDate.setMonth(
-      currentMonth - 1
-    );
-
-    setCurrentDate(newDate);
-  };
-
-  const goToNextMonth = () => {
-
-    const newDate = new Date(currentDate);
-
-    newDate.setMonth(
-      currentMonth + 1
-    );
-
-    setCurrentDate(newDate);
-  };
+  }, [user?.user_id, attendanceType, overall, scope]);
+  useFocusEffect(useCallback(() => { void load(); return () => request.current?.abort(); }, [load]));
+  const currentMonth = currentDate.getMonth();
+  const currentYear = currentDate.getFullYear();
+  const goToPreviousMonth = () => setCurrentDate(d => new Date(d.getFullYear(), d.getMonth() - 1, 1));
+  const goToNextMonth = () => setCurrentDate(d => new Date(d.getFullYear(), d.getMonth() + 1, 1));
 
   const monthName =
     currentDate.toLocaleString(
@@ -262,439 +139,446 @@ export default function AttendanceScreen() {
 
   return (
 
-    <View style={[styles.container, { backgroundColor: theme.background }]}>
+    <SafeAreaView edges={['top']} style={{ flex: 1, backgroundColor: '#2B145A' }}>
+      {focused && <StatusBar style="light" />}
+      <View style={[styles.container, { backgroundColor: theme.background }]}>
 
-      <ScrollView
-
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={onRefresh}
-            colors={['#5B3DF5']}
-            tintColor="#5B3DF5"
-          />
-        }
-
-        showsVerticalScrollIndicator={false}
-
-        contentContainerStyle={{
-          paddingBottom: 140,
-        }}
-      >
-
-        {/* HEADER */}
-        <LinearGradient
-          colors={['#2B145A', '#5B3DF5']}
-          style={styles.header}
-        >
-
-          <View style={styles.headerTop}>
-
-            <View>
-
-              <Text style={styles.title}>
-                Attendance
-              </Text>
-
-              <Text style={styles.subtitle}>
-                Track, manage and analyze attendance
-              </Text>
-
-            </View>
-
-            <NotificationBell />
-
-          </View>
-
-          {/* TABS */}
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.tabsWrapper}
-          >
-
-            <AttendanceTab
-              label="Practice"
-              icon="people"
-              active={attendanceType === 'practice'}
-              onPress={() =>
-                setAttendanceType('practice')
-              }
-            />
-
-            <AttendanceTab
-              label="Khidmat"
-              icon="heart"
-              active={attendanceType === 'khidmat'}
-              onPress={() =>
-                setAttendanceType('khidmat')
-              }
-            />
-
-            <AttendanceTab
-              label="Duties"
-              icon="clipboard"
-              active={attendanceType === 'duties'}
-              onPress={() =>
-                setAttendanceType('duties')
-              }
-            />
-
-          </ScrollView>
-
-        </LinearGradient>
-
-        {/* MONTH */}
-        {/* MONTH */}
-        <View style={styles.monthWrapper}>
-
-          <View
-            style={[
-              styles.monthSelector,
-              {
-                backgroundColor: theme.card,
-                borderColor: theme.border,
-              },
-            ]}
-          >
-
-            <TouchableOpacity
-              onPress={goToPreviousMonth}
-              style={styles.monthArrow}
-            >
-
-              <Ionicons
-                name="chevron-back"
-                size={22}
-                color="#fff"
-              />
-
-            </TouchableOpacity>
-
-            <View style={styles.monthCenter}>
-
-              <Ionicons
-                name="calendar-outline"
-                size={24}
-                color="#5B3DF5"
-              />
-
-              <Text style={[styles.monthText, { color: theme.title }]}>
-                {monthName} {currentYear}
-              </Text>
-
-            </View>
-
-            <TouchableOpacity
-              onPress={goToNextMonth}
-              style={styles.monthArrow}
-            >
-
-              <Ionicons
-                name="chevron-forward"
-                size={22}
-                color="#fff"
-              />
-
-            </TouchableOpacity>
-
-          </View>
-
-        </View>
-        {/* SUMMARY */}
-        {/* SUMMARY */}
         <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.summaryRow}
-        >
 
-          <AttendanceCard
-            icon="calendar"
-            value={String(stats.total)}
-            label={
-              user?.role === 'admin'
-                ? "Sessions"
-                : "Total"
-            }
-            color="#7B61FF"
-          />
-
-          <AttendanceCard
-            icon="checkmark-circle"
-            value={String(stats.present)}
-            label="Present"
-            color="#37C978"
-          />
-
-          <AttendanceCard
-            icon="close-circle"
-            value={String(stats.absent)}
-            label="Absent"
-            color="#FF5B5B"
-          />
-
-          <AttendanceCard
-            icon="pie-chart"
-            value={`${stats.percentage}%`}
-            label="Percentage"
-            color="#7B61FF"
-          />
-
-        </ScrollView>
-
-        {/* CALENDAR */}
-        <View
-          style={[
-            styles.calendarContainer,
-            {
-              backgroundColor: theme.card,
-              borderColor: theme.border,
-            },
-          ]}
-        >
-
-          <View style={styles.weekRow}>
-            {[
-              'Sun',
-              'Mon',
-              'Tue',
-              'Wed',
-              'Thu',
-              'Fri',
-              'Sat',
-            ].map((day) => (
-              <Text
-                style={[styles.weekText, { color: theme.subtitle }]}
-                key={day}
-              >
-                {day}
-              </Text>
-            ))}
-          </View>
-
-          <View style={styles.calendarGrid}>
-            {calendarDays.map((day, index) => {
-
-              if (day === null) {
-                return (
-                  <View
-                    key={`empty-${index}`}
-                    style={{
-                      width: CELL_SIZE,
-                      height: CELL_SIZE,
-                    }}
-                  />
-                );
-              }
-
-              const formattedDate =
-                `${currentYear}-${String(currentMonth + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-              const attendance =
-                markedDates.find(
-                  (item) => item.date === formattedDate
-                );
-
-              return (
-                <CalendarDay
-                  key={day}
-                  day={day}
-                  size={CELL_SIZE}
-                  selected={
-                    selectedDate === formattedDate
-                  }
-                  presentCount={
-                    attendance?.presentCount ||
-                    (attendance?.present ? 1 : 0)
-                  }
-                  absentCount={
-                    attendance?.absentCount ||
-                    (attendance?.absent ? 1 : 0)
-                  }
-                  onPress={() => handleSelectDay(day)}
-                />
-              );
-
-            })}
-          </View>
-
-        </View>
-
-        {/* LEGEND */}
-        <View
-          style={[
-            styles.legendContainer,
-            {
-              backgroundColor: theme.card,
-              borderColor: theme.border,
-            },
-          ]}
-        >
-
-          <View style={styles.legendItem}>
-            <View
-              style={[
-                styles.dot,
-                {
-                  backgroundColor: '#37C978',
-                },
-              ]}
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={() => void load()}
+              colors={['#5B3DF5']}
+              tintColor="#5B3DF5"
             />
+          }
 
-            <Text style={[styles.legendText, { color: theme.title }]}>
-              Present
-            </Text>
-          </View>
+          showsVerticalScrollIndicator={false}
 
-          <View style={styles.legendItem}>
-            <View
-              style={[
-                styles.dot,
-                {
-                  backgroundColor: '#FF3B30',
-                },
-              ]}
-            />
+          contentContainerStyle={{
+            paddingBottom: 24,
+            width: '100%', maxWidth: 760, alignSelf: 'center',
+          }}
+        >
 
-            <Text style={styles.legendText}>
-              Absent
-            </Text>
-          </View>
-
-        </View>
-        {canManageAttendance && (
-          <View
-            style={[
-              styles.eventCard,
-              {
-                backgroundColor: theme.card,
-                borderColor: theme.border,
-              },
-            ]}
+          {/* HEADER */}
+          <LinearGradient
+            colors={['#2B145A', '#5B3DF5']}
+            style={styles.header}
           >
 
-            <Text style={[styles.eventTitle, { color: theme.title }]}>
-              Select Event
-            </Text>
+            <View style={styles.headerTop}>
 
+              <View style={{ flex: 1, paddingRight: 8 }}>
+
+                <Text style={styles.title}>
+                  Attendance
+                </Text>
+
+                <Text style={styles.subtitle}>
+                  Track, manage and analyze attendance
+                </Text>
+
+              </View>
+
+              <NotificationBell />
+
+            </View>
+
+            {/* TABS */}
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.tabsWrapper}
             >
-              {EVENT_OPTIONS[
-                attendanceType as keyof typeof EVENT_OPTIONS
-              ].map((item) => (
 
-                <TouchableOpacity
-                  key={item}
-                  style={[
-                    styles.eventChip,
-                    {
-                      backgroundColor:
-                        eventName === item
-                          ? '#5B3DF5'
-                          : theme.input,
-                      borderColor:
-                        eventName === item
-                          ? '#5B3DF5'
-                          : theme.inputBorder,
-                    },
-                  ]}
-                  onPress={() => setEventName(item)}
-                >
+              <AttendanceTab
+                label="Practice"
+                icon="people"
+                active={attendanceType === 'practice'}
+                onPress={() =>
+                  selectType('practice')
+                }
+              />
 
-                  <Text
-                    style={[
-                      styles.eventChipText,
-                      {
-                        color:
-                          eventName === item
-                            ? '#fff'
-                            : theme.title,
-                      },
-                    ]}
-                  >
-                    {item}
-                  </Text>
+              <AttendanceTab
+                label="Khidmat"
+                icon="heart"
+                active={attendanceType === 'khidmat'}
+                onPress={() =>
+                  selectType('khidmat')
+                }
+              />
 
-                </TouchableOpacity>
+              <AttendanceTab
+                label="Duties"
+                icon="clipboard"
+                active={attendanceType === 'duties'}
+                onPress={() =>
+                  selectType('duties')
+                }
+              />
 
-              ))}
             </ScrollView>
 
-          </View>
-        )
-        }
+          </LinearGradient>
 
-        {/* VIEW MEMBERS BUTTON */}
-        {
-          canManageAttendance && (
+          {/* MONTH */}
+          {/* MONTH */}
+          <View style={styles.monthWrapper}>
 
-            <TouchableOpacity
-
-              style={styles.viewButton}
-
-              onPress={() => {
-
-                router.push({
-                  pathname: '/attendance-members',
-                  params: {
-                    attendanceType,
-                    selectedDate,
-                    eventName,
-                  },
-                });
-
-              }}
+            <View
+              style={[
+                styles.monthSelector,
+                {
+                  backgroundColor: theme.card,
+                  borderColor: theme.border,
+                },
+              ]}
             >
 
-              <LinearGradient
-                colors={['#6C4DFF', '#5B3DF5']}
-                style={styles.viewGradient}
+              <TouchableOpacity
+                onPress={goToPreviousMonth}
+                style={styles.monthArrow}
               >
 
                 <Ionicons
-                  name="people-outline"
+                  name="chevron-back"
                   size={22}
                   color="#fff"
                 />
 
-                <Text style={styles.viewText}>
-                  View Members
+              </TouchableOpacity>
+
+              <View style={styles.monthCenter}>
+
+                <Ionicons
+                  name="calendar-outline"
+                  size={24}
+                  color="#5B3DF5"
+                />
+
+                <Text style={[styles.monthText, { color: theme.title }]}>
+                  {monthName} {currentYear}
                 </Text>
 
-              </LinearGradient>
+              </View>
 
-            </TouchableOpacity>
-          )
-        }
+              <TouchableOpacity
+                onPress={goToNextMonth}
+                style={styles.monthArrow}
+              >
 
-        <View style={styles.historyButtonsContainer}>
+                <Ionicons
+                  name="chevron-forward"
+                  size={22}
+                  color="#fff"
+                />
 
-          <TouchableOpacity
-            style={styles.historyButton}
-            onPress={() =>
-              router.push(
-                `/attendance-history?type=${attendanceType}`
-              )
-            }
+              </TouchableOpacity>
+
+            </View>
+
+          </View>
+          {/* SUMMARY */}
+          {/* SUMMARY */}
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.summaryRow}
           >
-            <Ionicons
-              name="time-outline"
-              size={22}
-              color="#fff"
+
+            <AttendanceCard
+              icon="calendar"
+              value={stats ? String(stats.total) : "—"}
+              label={
+                user?.role === 'admin'
+                  ? "Sessions"
+                  : "Total"
+              }
+              color="#7B61FF"
             />
 
-            <Text style={styles.historyButtonText}>
-              View {attendanceType} History
-            </Text>
-          </TouchableOpacity>
+            <AttendanceCard
+              icon="checkmark-circle"
+              value={stats ? String(stats.present) : "—"}
+              label="Present"
+              color="#37C978"
+            />
 
-        </View>
+            <AttendanceCard
+              icon="close-circle"
+              value={stats ? String(stats.absent) : "—"}
+              label="Absent"
+              color="#FF5B5B"
+            />
 
-      </ScrollView >
+            <AttendanceCard
+              icon="pie-chart"
+              value={stats ? `${stats.percentage}%` : "—"}
+              label="Percentage"
+              color="#7B61FF"
+            />
 
-    </View >
+          </ScrollView>
+
+          {data.scope === scope && data.failed && <TouchableOpacity onPress={() => void load()} accessibilityRole="button"><Text style={{ color: theme.danger, margin: 18 }}>Some attendance data could not load. Tap to retry.</Text></TouchableOpacity>}
+          {/* CALENDAR */}
+          <View
+            style={[
+              styles.calendarContainer,
+              {
+                backgroundColor: theme.card,
+                borderColor: theme.border,
+              },
+            ]}
+          >
+
+            <View style={styles.weekRow}>
+              {[
+                'Sun',
+                'Mon',
+                'Tue',
+                'Wed',
+                'Thu',
+                'Fri',
+                'Sat',
+              ].map((day) => (
+                <Text
+                  style={[styles.weekText, { color: theme.subtitle }]}
+                  key={day}
+                >
+                  {day}
+                </Text>
+              ))}
+            </View>
+
+            <View style={styles.calendarGrid} onLayout={e => setCalendarWidth(e.nativeEvent.layout.width)}>
+              {calendarWidth > 0 && calendarDays.map((day, index) => {
+
+                if (day === null) {
+                  return (
+                    <View
+                      key={`empty-${index}`}
+                      style={{
+                        width: '14.2857%',
+                        height: CELL_SIZE + 12,
+                      }}
+                    />
+                  );
+                }
+
+                const formattedDate =
+                  `${currentYear}-${String(currentMonth + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+                const attendance =
+                  markedDates.find(
+                    (item) => item.date === formattedDate
+                  );
+
+                return (
+                  <View key={day} style={{ width: '14.2857%', alignItems: 'center' }}>
+                    <CalendarDay
+                      day={day}
+                      size={CELL_SIZE}
+                      selected={
+                        selectedDate === formattedDate
+                      }
+                      presentCount={
+                        attendance?.presentCount ||
+                        (attendance?.present ? 1 : 0)
+                      }
+                      absentCount={
+                        attendance?.absentCount ||
+                        (attendance?.absent ? 1 : 0)
+                      }
+                      onPress={() => handleSelectDay(day)}
+                    />
+                  </View>
+                );
+
+              })}
+            </View>
+
+          </View>
+
+          {/* LEGEND */}
+          <View
+            style={[
+              styles.legendContainer,
+              {
+                backgroundColor: theme.card,
+                borderColor: theme.border,
+              },
+            ]}
+          >
+
+            <View style={styles.legendItem}>
+              <View
+                style={[
+                  styles.dot,
+                  {
+                    backgroundColor: '#166534',
+                  },
+                ]}
+              />
+
+              <Text style={[styles.legendText, { color: theme.title }]}>
+                Present
+              </Text>
+            </View>
+
+            <View style={styles.legendItem}>
+              <View
+                style={[
+                  styles.dot,
+                  {
+                    backgroundColor: '#B91C1C',
+                  },
+                ]}
+              />
+
+              <Text style={[styles.legendText, { color: theme.title }]}>
+                Absent
+              </Text>
+            </View>
+
+          </View>
+          {canManageAttendance && (
+            <View
+              style={[
+                styles.eventCard,
+                {
+                  backgroundColor: theme.card,
+                  borderColor: theme.border,
+                },
+              ]}
+            >
+
+              <Text style={[styles.eventTitle, { color: theme.title }]}>
+                Select Event
+              </Text>
+
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+              >
+                {EVENT_OPTIONS[
+                  attendanceType as keyof typeof EVENT_OPTIONS
+                ].map((item) => (
+
+                  <TouchableOpacity
+                    key={item}
+                    style={[
+                      styles.eventChip,
+                      {
+                        backgroundColor:
+                          eventName === item
+                            ? '#5B3DF5'
+                            : theme.input,
+                        borderColor:
+                          eventName === item
+                            ? '#5B3DF5'
+                            : theme.inputBorder,
+                      },
+                    ]}
+                    onPress={() => setEventName(item)}
+                  >
+
+                    <Text
+                      style={[
+                        styles.eventChipText,
+                        {
+                          color:
+                            eventName === item
+                              ? '#fff'
+                              : theme.title,
+                        },
+                      ]}
+                    >
+                      {item}
+                    </Text>
+
+                  </TouchableOpacity>
+
+                ))}
+              </ScrollView>
+
+            </View>
+          )
+          }
+
+          {/* VIEW MEMBERS BUTTON */}
+          {
+            canManageAttendance && (
+
+              <TouchableOpacity
+
+                style={[styles.viewButton, { opacity: selectedDate.startsWith(`${currentYear}-${String(currentMonth + 1).padStart(2, '0')}-`) ? 1 : 0.5 }]}
+                disabled={!selectedDate.startsWith(`${currentYear}-${String(currentMonth + 1).padStart(2, '0')}-`)}
+
+                onPress={() => {
+
+                  router.push({
+                    pathname: '/attendance-members',
+                    params: {
+                      attendanceType,
+                      selectedDate,
+                      eventName,
+                    },
+                  });
+
+                }}
+              >
+
+                <LinearGradient
+                  colors={['#6C4DFF', '#5B3DF5']}
+                  style={styles.viewGradient}
+                >
+
+                  <Ionicons
+                    name="people-outline"
+                    size={22}
+                    color="#fff"
+                  />
+
+                  <Text style={styles.viewText}>
+                    View Members
+                  </Text>
+
+                </LinearGradient>
+
+              </TouchableOpacity>
+            )
+          }
+
+          <View style={styles.historyButtonsContainer}>
+
+            <TouchableOpacity
+              style={styles.historyButton}
+              onPress={() =>
+                router.push(
+                  `/attendance-history?type=${attendanceType}`
+                )
+              }
+            >
+              <Ionicons
+                name="time-outline"
+                size={22}
+                color="#fff"
+              />
+
+              <Text style={styles.historyButtonText}>
+                View {attendanceType} History
+              </Text>
+            </TouchableOpacity>
+
+          </View>
+
+        </ScrollView >
+
+      </View >
+    </SafeAreaView>
   );
 }
 
@@ -706,7 +590,7 @@ const styles = StyleSheet.create({
   },
 
   header: {
-    paddingTop: 70,
+    paddingTop: 24,
     paddingHorizontal: 24,
     paddingBottom: 36,
     borderBottomLeftRadius: 42,
@@ -746,7 +630,7 @@ const styles = StyleSheet.create({
 
     backgroundColor: '#fff',
 
-    height: 72,
+    minHeight: 72,
 
     borderRadius: 24,
 
@@ -798,8 +682,9 @@ const styles = StyleSheet.create({
 
   monthText: {
 
-    fontSize: 20,
-
+    fontSize: rf(18),
+    flexShrink: 1,
+    textAlign: 'center',
     fontWeight: '800',
 
     color: '#16162E',
@@ -874,7 +759,7 @@ const styles = StyleSheet.create({
   },
 
   viewGradient: {
-    height: 60,
+    minHeight: 60,
     borderRadius: 20,
 
     flexDirection: 'row',
@@ -895,7 +780,7 @@ const styles = StyleSheet.create({
   },
 
   historyButton: {
-    height: 62,
+    minHeight: 62,
     borderRadius: 24,
 
     flexDirection: 'row',

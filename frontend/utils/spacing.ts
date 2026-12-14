@@ -1,6 +1,4 @@
-// utils/spacing.ts
-
-import { wp, hp } from './responsive';
+import { wp } from './responsive';
 
 export const spacing = {
     xs: wp('2%'),

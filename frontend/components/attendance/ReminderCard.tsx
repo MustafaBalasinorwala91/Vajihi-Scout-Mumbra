@@ -28,7 +28,7 @@ const ReminderCard = () => {
                     </Text>
 
                     <Text style={styles.subtitle}>
-                        Don't forget to mark attendance!
+                        Don&apos;t forget to mark attendance!
                     </Text>
                 </View>
             </View>

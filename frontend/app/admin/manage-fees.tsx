@@ -3195,7 +3195,7 @@ export default function ManageFeesScreen() {
                             >
 
                               <Text style={styles.linkText}>
-                                Use today's date
+                                Use today&apos;s date
                               </Text>
 
                             </TouchableOpacity>

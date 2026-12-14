@@ -1,13 +1,12 @@
-import { PixelRatio, Dimensions } from 'react-native';
+import { Dimensions, PixelRatio } from 'react-native';
 
-const { width } = Dimensions.get('window');
+const BASE_WIDTH = 375;
+const MIN_SCALE = 0.90;
+const MAX_SCALE = 1.15;
 
-export const rf = (size: number) => {
-    const scale = width / 375;
-
-    const newSize = size * scale;
-
-    return Math.round(
-        PixelRatio.roundToNearestPixel(newSize)
-    );
-};
+/** Responsive font size in logical pixels. Native Text handles accessibility scaling. */
+export function rf(size: number): number {
+    const { width } = Dimensions.get('window');
+    const scale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, width / BASE_WIDTH));
+    return PixelRatio.roundToNearestPixel(size * scale);
+}

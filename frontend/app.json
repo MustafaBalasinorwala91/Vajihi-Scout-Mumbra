@@ -23,9 +23,9 @@
       },
       "edgeToEdgeEnabled": true,
       "permissions": [
-        "android.permission.READ_EXTERNAL_STORAGE",
-        "android.permission.WRITE_EXTERNAL_STORAGE",
-        "android.permission.CAMERA",
+        "android.permission.CAMERA"
+      ],
+      "blockedPermissions": [
         "android.permission.RECORD_AUDIO"
       ]
     },
@@ -49,10 +49,13 @@
         "expo-image-picker",
         {
           "photosPermission": "Access photos for profile picture",
-          "cameraPermission": "Take photos for profile picture"
+          "cameraPermission": "Take photos for profile picture",
+          "microphonePermission": false
         }
       ],
-      "expo-web-browser"
+      "expo-web-browser",
+      "expo-font",
+      "expo-notifications"
     ],
     "experiments": {
       "typedRoutes": true
