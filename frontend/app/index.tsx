@@ -33,7 +33,7 @@ export default function SplashScreen() {
       </View>
       <View style={styles.footer}>
         <Text style={styles.footerText}>Developed by</Text>
-        <Text style={styles.footerName}>Mustafa Balasinorwala &amp; Mansoor Kholkha</Text>
+        <Text style={styles.footerName}>Mustafa Balasinorwala &amp; Mansoor Kholkawala</Text>
         <Text style={styles.footerCopyright}>© 2026 Vajihi Scout Mumbra</Text>
         <Text style={styles.footerCopyright}>All Rights Reserved</Text>
       </View>
