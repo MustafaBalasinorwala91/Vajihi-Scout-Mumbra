@@ -19,7 +19,7 @@
       "package": "com.vajihi.scoutmumbra",
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/launcher-adaptive.png",
-        "backgroundColor": "#351060"
+        "backgroundColor": "#250540"
       },
       "edgeToEdgeEnabled": true,
       "permissions": [
