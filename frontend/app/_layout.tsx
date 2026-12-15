@@ -8,7 +8,10 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { ThemeProvider, useTheme } from '@/contexts/ThemeContext';
 import { AuthProvider, useAuth } from '@/contexts/AuthContext';
 
+import { useStartupSound } from '@/hooks/useStartupSound';
+
 function RootNavigator() {
+  useStartupSound();
   const { darkMode, theme, loadingTheme } = useTheme();
   const { loading, isAuthenticated, user, hasPermission } = useAuth();
   const signedIn = !loading && isAuthenticated;

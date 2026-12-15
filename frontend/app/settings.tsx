@@ -25,6 +25,7 @@ import { wp, hp } from '../utils/responsive';
 import { rf } from '../utils/fonts';
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme } from '../contexts/ThemeContext';
+import { STARTUP_SOUND_KEY } from '../hooks/useStartupSound';
 const STORAGE_KEYS = {
     language: 'vajihi_settings_language',
     country: 'vajihi_settings_country',
@@ -110,6 +111,24 @@ export default function SettingsScreen() {
     const insets = useSafeAreaInsets();
     const version = Constants.expoConfig?.version ?? 'Unknown';
     const { darkMode, theme, setDarkMode } = useTheme();
+    const [startupSound, setStartupSound] = useState(true);
+    const [startupSoundReady, setStartupSoundReady] = useState(false);
+    const startupSoundBusy = useRef(false);
+    useEffect(() => {
+        let active = true;
+        void AsyncStorage.getItem(STARTUP_SOUND_KEY).then(value => {
+            if (active) { setStartupSound(value !== 'false'); setStartupSoundReady(true); }
+        }).catch(() => { /* Keep the control disabled if storage cannot be read. */ });
+        return () => { active = false; };
+    }, []);
+    const updateStartupSound = async (value: boolean) => {
+        if (startupSoundBusy.current || !startupSoundReady) return;
+        startupSoundBusy.current = true;
+        setStartupSoundReady(false);
+        try { await AsyncStorage.setItem(STARTUP_SOUND_KEY, String(value)); setStartupSound(value); }
+        catch { showDialog('Unable to save', 'Please try changing the startup sound preference again.'); }
+        finally { startupSoundBusy.current = false; setStartupSoundReady(true); }
+    };
     const [notifications, setNotifications] = useState(true);
     const [privacyMode, setPrivacyMode] = useState(true);
     const [language, setLanguage] = useState('English');
@@ -337,19 +356,7 @@ export default function SettingsScreen() {
                     {dialog.actions.map((action, index) => (
                         <TouchableOpacity key={`${index}-${action.text}`} accessibilityRole="button"
                             onPress={() => selectDialogAction(action)}
-                            style={[
-                                styles.dialogButton,
-                                {
-                                    backgroundColor:
-                                        action.style === 'destructive'
-                                            ? theme.dangerBackground
-                                            : theme.input,
-                                },
-                                dialog.title === 'Contact Us' && {
-                                    flexGrow: 0,
-                                    marginLeft: action.text === 'Close' ? 'auto' : 0,
-                                },
-                            ]}>
+                            style={[styles.dialogButton, { backgroundColor: action.style === 'destructive' ? theme.dangerBackground : theme.input }, dialog.title === 'Contact Us' && { flexGrow: 0, marginLeft: action.text === 'Close' ? 'auto' : 0 }]}>
                             <Text style={[styles.dialogButtonText, { color: action.style === 'destructive' ? theme.danger : action.style === 'cancel' ? theme.subtitle : theme.accent }]}>{action.text}</Text>
                         </TouchableOpacity>
                     ))}
@@ -421,6 +428,14 @@ export default function SettingsScreen() {
                             />
                         }
                     />
+                    {Platform.OS !== 'web' && <SettingsCard
+                        icon="volume-medium-outline"
+                        title="Startup Sound"
+                        subtitle="Play the Vajihi Band signature on app launch"
+                        right={<Switch value={startupSound} disabled={!startupSoundReady}
+                            accessibilityLabel="Startup Sound" onValueChange={updateStartupSound}
+                            trackColor={{ false: '#ccc', true: '#5B4FCE' }} thumbColor="#fff" />}
+                    />}
                     <Text style={[styles.sectionTitle, { color: theme.section }]}>
                         Security
                     </Text>
