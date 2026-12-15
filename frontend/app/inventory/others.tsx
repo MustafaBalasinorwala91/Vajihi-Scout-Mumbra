@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useMemo, useState } from 'react';
 import {
     View,
     Text,
@@ -13,7 +13,11 @@ import {
 import { useRouter } from 'expo-router';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import api from '../../services/api';
+import { isAxiosError } from 'axios';
+import { useIsFocused } from '@react-navigation/native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
 import NotificationBell from '../../components/common/NotificationBell';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
@@ -36,7 +40,7 @@ type InventoryItem = {
 type FilterType = 'All' | 'Available' | 'Assigned' | 'Under Repair';
 
 const getImageUri = (value?: string | null) => {
-    if (!value) return null;
+    if (typeof value !== 'string' || !value) return null;
 
     const trimmed = value.trim();
     if (!trimmed) return null;
@@ -55,7 +59,11 @@ const getImageUri = (value?: string | null) => {
 
 export default function OthersScreen() {
     const router = useRouter();
-    const { theme } = useTheme();
+    const { theme, darkMode } = useTheme();
+    const focused = useIsFocused();
+    const insets = useSafeAreaInsets();
+    const request = useRef<AbortController | null>(null);
+    const styles = useMemo(() => makeStyles(theme, darkMode), [theme, darkMode]);
 
     const { user, hasPermission } = useAuth();
 
@@ -71,82 +79,37 @@ export default function OthersScreen() {
     const [activeFilter, setActiveFilter] =
         useState<FilterType>('All');
 
-    const loadOthers = useCallback(async () => {
+    const loadOthers = useCallback(async (refresh = false) => {
+        request.current?.abort();
+        const controller = new AbortController();
+        request.current = controller;
+        setError('');
+        setLoading(!refresh);
+        setRefreshing(refresh);
         try {
-            setError('');
-
-            const BACKEND_URL =
-                process.env.EXPO_PUBLIC_BACKEND_URL;
-
-            if (!BACKEND_URL) {
-                throw new Error(
-                    'EXPO_PUBLIC_BACKEND_URL is not configured.'
-                );
+            const { data } = await api.get('/inventory', { params: { category: 'other' }, signal: controller.signal });
+            if (!Array.isArray(data) || data.some(item => !item || typeof item.item_id !== 'string' || typeof item.name !== 'string' || item.category !== 'other')) {
+                throw new Error('Invalid inventory response.');
             }
-
-            const sessionToken = await AsyncStorage.getItem('session_token');
-
-            if (!sessionToken) {
-                throw new Error('Session expired. Please login again.');
+            if (!controller.signal.aborted) setItems(data);
+        } catch (err: unknown) {
+            if (!controller.signal.aborted) {
+                setItems([]);
+                const detail = isAxiosError(err) ? err.response?.data?.detail : undefined;
+                setError(typeof detail === 'string' ? detail : 'Unable to load inventory. Please try again.');
             }
-
-            const response = await fetch(
-                `${BACKEND_URL}/api/inventory`,
-                {
-                    method: 'GET',
-                    headers: {
-                        Authorization: `Bearer ${sessionToken}`,
-                        'Content-Type': 'application/json',
-                    },
-                }
-            );
-            if (!response.ok) {
-                const message = await response.text();
-
-                throw new Error(
-                    message ||
-                    `Failed to load others (${response.status}).`
-                );
-            }
-
-            const data = await response.json();
-
-            if (!Array.isArray(data)) {
-                throw new Error(
-                    'Invalid inventory response.'
-                );
-            }
-
-            const others = data.filter(
-                (item: InventoryItem) =>
-                    item?.category === 'other'
-            );
-
-            setItems(others);
-        } catch (err: any) {
-            console.log(
-                'Other inventory error:',
-                err
-            );
-
-            setError(
-                err?.message ||
-                'Unable to load other items.'
-            );
         } finally {
-            setLoading(false);
-            setRefreshing(false);
+            if (!controller.signal.aborted) { setLoading(false); setRefreshing(false); }
         }
     }, []);
 
     useEffect(() => {
-        loadOthers();
-    }, [loadOthers]);
+        if (focused && user?.user_id) void loadOthers();
+        else { setItems([]); setLoading(true); }
+        return () => request.current?.abort();
+    }, [focused, user?.user_id, loadOthers]);
 
-    const onRefresh = async () => {
-        setRefreshing(true);
-        await loadOthers();
-    };
+    const onRefresh = () => { void loadOthers(true); };
 
     const filteredItems = useMemo(() => {
         const searchText =
@@ -236,17 +199,18 @@ export default function OthersScreen() {
     if (loading) {
         return (
             <View style={styles.loadingContainer}>
+                {focused && <StatusBar style={darkMode ? "light" : "dark"} />}
                 <View style={styles.loadingIcon}>
                     <MaterialCommunityIcons
                         name="package-variant-closed"
                         size={36}
-                        color="#2878D8"
+                        color={(darkMode ? '#93C5FD' : "#2878D8")}
                     />
                 </View>
 
                 <ActivityIndicator
                     size="small"
-                    color="#2878D8"
+                    color={(darkMode ? '#93C5FD' : "#2878D8")}
                     style={{ marginTop: 18 }}
                 />
 
@@ -260,11 +224,12 @@ export default function OthersScreen() {
     if (error && items.length === 0) {
         return (
             <View style={styles.errorContainer}>
+                {focused && <StatusBar style={darkMode ? "light" : "dark"} />}
                 <View style={styles.errorIcon}>
                     <Ionicons
                         name="alert-circle-outline"
                         size={40}
-                        color="#FF4D4F"
+                        color={(darkMode ? '#FDA4AF' : "#FF4D4F")}
                     />
                 </View>
 
@@ -278,7 +243,7 @@ export default function OthersScreen() {
 
                 <TouchableOpacity
                     style={styles.retryButton}
-                    onPress={loadOthers}
+                    onPress={() => { void loadOthers(); }}
                     activeOpacity={0.85}
                 >
                     <Text style={styles.retryText}>
@@ -291,6 +256,8 @@ export default function OthersScreen() {
 
     return (
         <View style={[styles.container, { backgroundColor: theme.background }]}>
+            {focused && <StatusBar style="light" />}
+            <View style={{ height: insets.top, backgroundColor: "#123B68" }} />
             <ScrollView
                 showsVerticalScrollIndicator={false}
                 refreshControl={
@@ -298,11 +265,11 @@ export default function OthersScreen() {
                         refreshing={refreshing}
                         onRefresh={onRefresh}
                         colors={['#2878D8']}
-                        tintColor="#2878D8"
+                        tintColor={(darkMode ? '#93C5FD' : "#2878D8")}
                     />
                 }
                 contentContainerStyle={
-                    styles.scrollContent
+                    [styles.scrollContent, { paddingBottom: Math.max(24, insets.bottom + 16) }]
                 }
             >
 
@@ -321,7 +288,7 @@ export default function OthersScreen() {
 
                         <TouchableOpacity
                             activeOpacity={0.7}
-                            onPress={() => router.back()}
+                            onPress={() => router.canGoBack() ? router.back() : router.replace("/(tabs)/inventory")}
                             style={styles.backButton}
                         >
                             <Ionicons
@@ -343,7 +310,6 @@ export default function OthersScreen() {
 
                             <Text
                                 style={styles.headerSubtitle}
-                                numberOfLines={1}
                             >
                                 Manage others & assignments
                             </Text>
@@ -390,7 +356,7 @@ export default function OthersScreen() {
                         <Ionicons
                             name="chevron-forward"
                             size={22}
-                            color="#2878D8"
+                            color={(darkMode ? '#93C5FD' : "#2878D8")}
                         />
                     </TouchableOpacity>
                 )}
@@ -404,14 +370,14 @@ export default function OthersScreen() {
                         <Ionicons
                             name="search"
                             size={22}
-                            color="#999"
+                            color={(darkMode ? '#B8B8C7' : "#999")}
                         />
 
                         <TextInput
                             value={search}
                             onChangeText={setSearch}
                             placeholder="Search other items..."
-                            placeholderTextColor="#999"
+                            placeholderTextColor={theme.placeholder}
                             style={styles.searchInput}
                             returnKeyType="search"
                         />
@@ -425,7 +391,7 @@ export default function OthersScreen() {
                                 <Ionicons
                                     name="close-circle"
                                     size={20}
-                                    color="#AAA"
+                                    color={(darkMode ? '#B8B8C7' : "#AAA")}
                                 />
                             </TouchableOpacity>
                         )}
@@ -492,14 +458,14 @@ export default function OthersScreen() {
                                 styles.statIcon,
                                 {
                                     backgroundColor:
-                                        '#E7F1FF',
+                                        (darkMode ? '#1C304C' : '#E7F1FF'),
                                 },
                             ]}
                         >
                             <Ionicons
                                 name="grid-outline"
                                 size={22}
-                                color="#2878D8"
+                                color={(darkMode ? '#93C5FD' : "#2878D8")}
                             />
                         </View>
 
@@ -518,14 +484,14 @@ export default function OthersScreen() {
                                 styles.statIcon,
                                 {
                                     backgroundColor:
-                                        '#E9FFF2',
+                                        (darkMode ? '#16382B' : '#E9FFF2'),
                                 },
                             ]}
                         >
                             <Ionicons
                                 name="checkmark-circle-outline"
                                 size={22}
-                                color="#22B866"
+                                color={(darkMode ? '#86EFAC' : "#22B866")}
                             />
                         </View>
 
@@ -544,14 +510,14 @@ export default function OthersScreen() {
                                 styles.statIcon,
                                 {
                                     backgroundColor:
-                                        '#FFF4E4',
+                                        (darkMode ? '#3B2D16' : '#FFF4E4'),
                                 },
                             ]}
                         >
                             <Ionicons
                                 name="person-outline"
                                 size={22}
-                                color="#F59E0B"
+                                color={(darkMode ? '#FCD34D' : "#F59E0B")}
                             />
                         </View>
 
@@ -570,14 +536,14 @@ export default function OthersScreen() {
                                 styles.statIcon,
                                 {
                                     backgroundColor:
-                                        '#FFEAEA',
+                                        (darkMode ? '#3B2028' : '#FFEAEA'),
                                 },
                             ]}
                         >
                             <Ionicons
                                 name="build-outline"
                                 size={22}
-                                color="#FF4D4F"
+                                color={(darkMode ? '#FDA4AF' : "#FF4D4F")}
                             />
                         </View>
 
@@ -628,7 +594,7 @@ export default function OthersScreen() {
                             <MaterialCommunityIcons
                                 name="package-variant-closed-remove"
                                 size={40}
-                                color="#2878D8"
+                                color={(darkMode ? '#93C5FD' : "#2878D8")}
                             />
                         </View>
 
@@ -703,7 +669,7 @@ export default function OthersScreen() {
                                     <MaterialCommunityIcons
                                         name="package-variant-closed"
                                         size={38}
-                                        color="#2878D8"
+                                        color={(darkMode ? '#93C5FD' : "#2878D8")}
                                     />
                                 )}
                             </View>
@@ -730,8 +696,8 @@ export default function OthersScreen() {
                                             {
                                                 backgroundColor:
                                                     lowStock
-                                                        ? '#FFF3E2'
-                                                        : '#E8FFF0',
+                                                        ? theme.warningBackground
+                                                        : theme.successBackground,
                                             },
                                         ]}
                                     >
@@ -741,8 +707,8 @@ export default function OthersScreen() {
                                                 {
                                                     color:
                                                         lowStock
-                                                            ? '#F59E0B'
-                                                            : '#22B866',
+                                                            ? theme.warning
+                                                            : theme.success,
                                                 },
                                             ]}
                                         >
@@ -777,7 +743,7 @@ export default function OthersScreen() {
                                             style={[
                                                 styles.itemStatValue,
                                                 {
-                                                    color: '#2878D8',
+                                                    color: theme.info,
                                                 },
                                             ]}
                                         >
@@ -801,7 +767,7 @@ export default function OthersScreen() {
                                             style={[
                                                 styles.itemStatValue,
                                                 {
-                                                    color: '#22B866',
+                                                    color: theme.success,
                                                 },
                                             ]}
                                         >
@@ -825,7 +791,7 @@ export default function OthersScreen() {
                                             style={[
                                                 styles.itemStatValue,
                                                 {
-                                                    color: '#F59E0B',
+                                                    color: theme.warning,
                                                 },
                                             ]}
                                         >
@@ -849,7 +815,7 @@ export default function OthersScreen() {
                                             style={[
                                                 styles.itemStatValue,
                                                 {
-                                                    color: '#FF4D4F',
+                                                    color: theme.danger,
                                                 },
                                             ]}
                                         >
@@ -871,7 +837,7 @@ export default function OthersScreen() {
                             <Ionicons
                                 name="chevron-forward"
                                 size={24}
-                                color="#2878D8"
+                                color={(darkMode ? '#93C5FD' : "#2878D8")}
                             />
 
                         </TouchableOpacity>
@@ -887,22 +853,22 @@ export default function OthersScreen() {
     );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (theme: ReturnType<typeof useTheme>["theme"], darkMode: boolean) => StyleSheet.create({
 
     container: {
         flex: 1,
-        backgroundColor: '#F6F4FF',
+        backgroundColor: theme.background,
     },
 
     scrollContent: {
-        paddingBottom: 120,
+        paddingBottom: 24,
     },
 
     /* LOADING */
 
     loadingContainer: {
         flex: 1,
-        backgroundColor: '#F6F4FF',
+        backgroundColor: theme.background,
         justifyContent: 'center',
         alignItems: 'center',
     },
@@ -911,14 +877,14 @@ const styles = StyleSheet.create({
         width: 76,
         height: 76,
         borderRadius: 25,
-        backgroundColor: '#E7F1FF',
+        backgroundColor: (darkMode ? '#1C304C' : '#E7F1FF'),
         justifyContent: 'center',
         alignItems: 'center',
     },
 
     loadingText: {
         marginTop: 12,
-        color: '#2878D8',
+        color: theme.info,
         fontSize: 15,
         fontWeight: '600',
     },
@@ -927,7 +893,7 @@ const styles = StyleSheet.create({
 
     errorContainer: {
         flex: 1,
-        backgroundColor: '#F6F4FF',
+        backgroundColor: theme.background,
         justifyContent: 'center',
         alignItems: 'center',
         paddingHorizontal: 35,
@@ -937,7 +903,7 @@ const styles = StyleSheet.create({
         width: 76,
         height: 76,
         borderRadius: 25,
-        backgroundColor: '#FFEAEA',
+        backgroundColor: theme.dangerBackground,
         justifyContent: 'center',
         alignItems: 'center',
     },
@@ -946,13 +912,13 @@ const styles = StyleSheet.create({
         marginTop: 17,
         fontSize: 20,
         fontWeight: '800',
-        color: '#16162E',
+        color: theme.title,
     },
 
     errorMessage: {
         marginTop: 8,
         fontSize: 13,
-        color: '#777',
+        color: theme.subtitle,
         textAlign: 'center',
         lineHeight: 19,
     },
@@ -974,18 +940,18 @@ const styles = StyleSheet.create({
     addOtherButton: {
         marginHorizontal: 20,
         marginTop: 16,
-        backgroundColor: '#fff',
+        backgroundColor: theme.card,
         borderRadius: 19,
         padding: 14,
         flexDirection: 'row',
         alignItems: 'center',
-        elevation: 3,
+        elevation: darkMode ? 0 : 3,
         shadowColor: '#000',
         shadowOffset: {
             width: 0,
             height: 3,
         },
-        shadowOpacity: 0.06,
+        shadowOpacity: darkMode ? 0 : 0.06,
         shadowRadius: 7,
     },
 
@@ -1000,13 +966,13 @@ const styles = StyleSheet.create({
     },
 
     addOtherTitle: {
-        color: '#16162E',
+        color: theme.title,
         fontSize: 15,
         fontWeight: '800',
     },
 
     addOtherSubtitle: {
-        color: '#777',
+        color: theme.subtitle,
         fontSize: 11.5,
         marginTop: 3,
     },
@@ -1014,7 +980,7 @@ const styles = StyleSheet.create({
     /* HEADER */
 
     header: {
-        paddingTop: 66,
+        paddingTop: 24,
         paddingHorizontal: 18,
         paddingBottom: 28,
         borderBottomLeftRadius: 34,
@@ -1064,7 +1030,7 @@ const styles = StyleSheet.create({
     searchBox: {
         flex: 1,
         height: 58,
-        backgroundColor: '#fff',
+        backgroundColor: theme.card,
         borderRadius: 20,
         paddingHorizontal: 17,
         flexDirection: 'row',
@@ -1075,15 +1041,15 @@ const styles = StyleSheet.create({
             width: 0,
             height: 4,
         },
-        shadowOpacity: 0.07,
+        shadowOpacity: darkMode ? 0 : 0.07,
         shadowRadius: 8,
-        elevation: 4,
+        elevation: darkMode ? 0 : 4,
     },
 
     searchInput: {
         flex: 1,
         marginLeft: 10,
-        color: '#16162E',
+        color: theme.title,
         fontSize: 15,
     },
 
@@ -1099,12 +1065,12 @@ const styles = StyleSheet.create({
         height: 42,
         paddingHorizontal: 21,
         borderRadius: 22,
-        backgroundColor: '#fff',
+        backgroundColor: theme.card,
         justifyContent: 'center',
         alignItems: 'center',
         marginRight: 10,
         borderWidth: 1,
-        borderColor: '#ECE8F7',
+        borderColor: theme.border,
     },
 
     filterChipActive: {
@@ -1113,7 +1079,7 @@ const styles = StyleSheet.create({
     },
 
     filterChipText: {
-        color: '#30304A',
+        color: theme.title,
         fontSize: 13.5,
         fontWeight: '600',
     },
@@ -1129,7 +1095,7 @@ const styles = StyleSheet.create({
         justifyContent: 'space-between',
         marginHorizontal: 20,
         marginTop: 18,
-        backgroundColor: '#fff',
+        backgroundColor: theme.card,
         borderRadius: 24,
         paddingVertical: 15,
         paddingHorizontal: 7,
@@ -1139,9 +1105,9 @@ const styles = StyleSheet.create({
             width: 0,
             height: 5,
         },
-        shadowOpacity: 0.07,
+        shadowOpacity: darkMode ? 0 : 0.07,
         shadowRadius: 10,
-        elevation: 5,
+        elevation: darkMode ? 0 : 5,
     },
 
     statCard: {
@@ -1162,13 +1128,13 @@ const styles = StyleSheet.create({
     statValue: {
         fontSize: 19,
         fontWeight: '800',
-        color: '#16162E',
+        color: theme.title,
     },
 
     statLabel: {
         marginTop: 3,
         fontSize: 10,
-        color: '#666',
+        color: theme.subtitle,
         textAlign: 'center',
     },
 
@@ -1186,17 +1152,17 @@ const styles = StyleSheet.create({
     resultTitle: {
         fontSize: 22,
         fontWeight: '800',
-        color: '#16162E',
+        color: theme.title,
     },
 
     resultSubtitle: {
         fontSize: 13,
-        color: '#777',
+        color: theme.subtitle,
         marginTop: 3,
     },
 
     searchResultText: {
-        color: '#2878D8',
+        color: theme.info,
         fontSize: 12,
         fontWeight: '700',
     },
@@ -1206,7 +1172,7 @@ const styles = StyleSheet.create({
     otherCard: {
         marginHorizontal: 20,
         marginTop: 12,
-        backgroundColor: '#fff',
+        backgroundColor: theme.card,
         borderRadius: 23,
         padding: 12,
         flexDirection: 'row',
@@ -1217,16 +1183,16 @@ const styles = StyleSheet.create({
             width: 0,
             height: 4,
         },
-        shadowOpacity: 0.06,
+        shadowOpacity: darkMode ? 0 : 0.06,
         shadowRadius: 8,
-        elevation: 3,
+        elevation: darkMode ? 0 : 3,
     },
 
     otherIcon: {
         width: 68,
         height: 68,
         borderRadius: 19,
-        backgroundColor: '#E7F1FF',
+        backgroundColor: (darkMode ? '#1C304C' : '#E7F1FF'),
         justifyContent: 'center',
         alignItems: 'center',
         overflow: 'hidden',
@@ -1252,7 +1218,7 @@ const styles = StyleSheet.create({
         flex: 1,
         fontSize: 17,
         fontWeight: '800',
-        color: '#16162E',
+        color: theme.title,
         marginRight: 7,
     },
 
@@ -1268,7 +1234,7 @@ const styles = StyleSheet.create({
     },
 
     otherDescription: {
-        color: '#777',
+        color: theme.subtitle,
         fontSize: 12.5,
         lineHeight: 17,
         marginTop: 5,
@@ -1284,6 +1250,7 @@ const styles = StyleSheet.create({
     itemStat: {
         flex: 1,
         minHeight: 43,
+        paddingVertical: 4,
         borderRadius: 10,
         justifyContent: 'center',
         alignItems: 'center',
@@ -1291,19 +1258,19 @@ const styles = StyleSheet.create({
     },
 
     totalStat: {
-        backgroundColor: '#EAF3FF',
+        backgroundColor: theme.infoBackground,
     },
 
     availableStat: {
-        backgroundColor: '#E9FFF2',
+        backgroundColor: theme.successBackground,
     },
 
     assignedStat: {
-        backgroundColor: '#FFF4E4',
+        backgroundColor: theme.warningBackground,
     },
 
     repairStat: {
-        backgroundColor: '#FFEAEA',
+        backgroundColor: theme.dangerBackground,
     },
 
     itemStatValue: {
@@ -1312,8 +1279,9 @@ const styles = StyleSheet.create({
     },
 
     itemStatLabel: {
-        fontSize: 8.5,
-        color: '#666',
+        fontSize: 9,
+        textAlign: "center",
+        color: theme.subtitle,
         marginTop: 1,
     },
 
@@ -1322,7 +1290,7 @@ const styles = StyleSheet.create({
     emptyCard: {
         marginHorizontal: 20,
         marginTop: 25,
-        backgroundColor: '#fff',
+        backgroundColor: theme.card,
         borderRadius: 24,
         paddingVertical: 45,
         paddingHorizontal: 25,
@@ -1333,16 +1301,16 @@ const styles = StyleSheet.create({
             width: 0,
             height: 4,
         },
-        shadowOpacity: 0.05,
+        shadowOpacity: darkMode ? 0 : 0.05,
         shadowRadius: 8,
-        elevation: 3,
+        elevation: darkMode ? 0 : 3,
     },
 
     emptyIcon: {
         width: 72,
         height: 72,
         borderRadius: 24,
-        backgroundColor: '#E7F1FF',
+        backgroundColor: (darkMode ? '#1C304C' : '#E7F1FF'),
         justifyContent: 'center',
         alignItems: 'center',
     },
@@ -1350,18 +1318,18 @@ const styles = StyleSheet.create({
     emptyTitle: {
         fontSize: 19,
         fontWeight: '800',
-        color: '#16162E',
+        color: theme.title,
         marginTop: 15,
     },
 
     emptyMessage: {
-        color: '#777',
+        color: theme.subtitle,
         fontSize: 13,
         marginTop: 6,
         textAlign: 'center',
     },
 
     bottomSpace: {
-        height: 40,
+        height: 0,
     },
 });

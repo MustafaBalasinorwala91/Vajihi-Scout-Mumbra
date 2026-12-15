@@ -1,4 +1,8 @@
-import React, { useState } from 'react';
+import { useTheme } from '../contexts/ThemeContext';
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useIsFocused } from "@react-navigation/native";
+import { StatusBar } from "expo-status-bar";
+import React, { useRef, useState } from 'react';
 import {
     ActivityIndicator,
     Alert,
@@ -38,7 +42,12 @@ type ComponentDraft = {
 const SIZE_OPTIONS = ['XS', 'S', 'M', 'L', 'XL', 'XXL'];
 
 export default function UniformAddScreen() {
+    const { darkMode } = useTheme();
+    const styles = makeStyles(darkMode);
+
     const router = useRouter();
+    const insets = useSafeAreaInsets();
+    const focused = useIsFocused();
 
     const { user, hasPermission } = useAuth();
 
@@ -72,6 +81,7 @@ export default function UniformAddScreen() {
     ]);
 
     const [saving, setSaving] = useState(false);
+    const saveLock = useRef(false);
 
     const pickImages = async () => {
         if (images.length >= MAX_IMAGES) {
@@ -98,6 +108,10 @@ export default function UniformAddScreen() {
         });
 
         if (result.canceled) return;
+        if (result.assets.some(asset => !asset.base64)) {
+            Alert.alert("Image unavailable", "Please select an image that can be read.");
+            return;
+        }
 
         const picked = result.assets
             .map((asset) => {
@@ -187,6 +201,10 @@ export default function UniformAddScreen() {
         if (result.canceled || !result.assets[0]) return;
 
         const asset = result.assets[0];
+        if (!asset.base64) {
+            Alert.alert("Image unavailable", "Please select an image that can be read.");
+            return;
+        }
         const image = asset.base64
             ? `data:${asset.mimeType || 'image/jpeg'};base64,${asset.base64}`
             : asset.uri;
@@ -195,6 +213,7 @@ export default function UniformAddScreen() {
     };
 
     const handleCreate = async () => {
+        if (saveLock.current) return;
         if (!hasUniformPermission) {
             Alert.alert(
                 'Permission Required',
@@ -236,7 +255,7 @@ export default function UniformAddScreen() {
 
         const parsedOrder = displayOrder.trim() ? Number(displayOrder) : 0;
 
-        if (!Number.isInteger(parsedOrder) || parsedOrder < 0) {
+        if (!Number.isSafeInteger(parsedOrder) || parsedOrder < 0) {
             Alert.alert('Invalid Display Order', 'Display order must be a whole number.');
             return;
         }
@@ -250,6 +269,7 @@ export default function UniformAddScreen() {
         }
 
         try {
+            saveLock.current = true;
             setSaving(true);
 
             const token = await AsyncStorage.getItem('session_token');
@@ -267,7 +287,7 @@ export default function UniformAddScreen() {
                 components: validComponents,
                 is_mandatory: mandatory,
                 display_order: parsedOrder,
-                active,
+                ...(isAdmin ? { active } : {}),
             };
 
             if (isAdmin) {
@@ -315,16 +335,18 @@ export default function UniformAddScreen() {
                 error?.message || 'Failed to create uniform catalogue.'
             );
         } finally {
+            saveLock.current = false;
             setSaving(false);
         }
     };
     if (!hasUniformPermission) {
         return (
             <View style={styles.centerContainer}>
+                {focused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <Ionicons
                     name="lock-closed-outline"
                     size={48}
-                    color="#6C4DFF"
+                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                 />
 
                 <Text style={styles.errorTitle}>
@@ -353,8 +375,9 @@ export default function UniformAddScreen() {
                 colors={['#2B145A', '#6C4DFF']}
                 start={{ x: 0, y: 0 }}
                 end={{ x: 1, y: 1 }}
-                style={styles.header}
+                style={[styles.header, { paddingTop: insets.top + 16 }]}
             >
+                {focused && <StatusBar style="light" />}
                 <View style={styles.headerTop}>
                     <TouchableOpacity
                         style={styles.headerButton}
@@ -388,7 +411,7 @@ export default function UniformAddScreen() {
                 >
                     <View style={styles.introCard}>
                         <View style={styles.introIcon}>
-                            <Ionicons name="shirt-outline" size={30} color="#6C4DFF" />
+                            <Ionicons name="shirt-outline" size={30} color={(darkMode ? '#B5A8FF' : "#6C4DFF")} />
                         </View>
                         <View style={styles.introText}>
                             <Text style={styles.pageTitle}>New Uniform Package</Text>
@@ -472,7 +495,7 @@ export default function UniformAddScreen() {
                                     activeOpacity={0.8}
                                     onPress={pickImages}
                                 >
-                                    <Ionicons name="camera-outline" size={27} color="#6C4DFF" />
+                                    <Ionicons name="camera-outline" size={27} color={(darkMode ? '#B5A8FF' : "#6C4DFF")} />
                                     <Text style={styles.addImageText}>Add Image</Text>
                                 </TouchableOpacity>
                             )}
@@ -511,7 +534,7 @@ export default function UniformAddScreen() {
                                         onPress={() => removeComponent(index)}
                                         style={styles.deleteComponent}
                                     >
-                                        <Ionicons name="trash-outline" size={20} color="#FF4D4F" />
+                                        <Ionicons name="trash-outline" size={20} color={(darkMode ? '#FDA4AF' : "#FF4D4F")} />
                                     </TouchableOpacity>
                                 </View>
 
@@ -556,7 +579,7 @@ export default function UniformAddScreen() {
                                         style={styles.componentImageButton}
                                         onPress={() => pickComponentImage(index)}
                                     >
-                                        <Ionicons name="image-outline" size={21} color="#6C4DFF" />
+                                        <Ionicons name="image-outline" size={21} color={(darkMode ? '#B5A8FF' : "#6C4DFF")} />
                                         <Text style={styles.componentImageButtonText}>
                                             {component.image ? 'Change Image' : 'Add Image'}
                                         </Text>
@@ -722,10 +745,12 @@ function SectionTitle({
     icon: keyof typeof Ionicons.glyphMap;
     title: string;
 }) {
+    const { darkMode } = useTheme();
+    const styles = makeStyles(darkMode);
     return (
         <View style={styles.sectionHeader}>
             <View style={styles.sectionIcon}>
-                <Ionicons name={icon} size={21} color="#6C4DFF" />
+                <Ionicons name={icon} size={21} color={darkMode ? '#B5A8FF' : "#6C4DFF"} />
             </View>
             <Text style={styles.sectionTitle}>{title}</Text>
         </View>
@@ -749,6 +774,8 @@ function Field({
     keyboardType?: 'default' | 'number-pad' | 'decimal-pad';
     autoCapitalize?: 'none' | 'sentences' | 'words' | 'characters';
 }) {
+    const { darkMode } = useTheme();
+    const styles = makeStyles(darkMode);
     return (
         <View style={styles.field}>
             <Text style={styles.fieldLabel}>{label}</Text>
@@ -756,7 +783,7 @@ function Field({
                 value={value}
                 onChangeText={onChangeText}
                 placeholder={placeholder}
-                placeholderTextColor="#999"
+                placeholderTextColor={darkMode ? '#A5A5B8' : "#999"}
                 multiline={multiline}
                 keyboardType={keyboardType || 'default'}
                 autoCapitalize={autoCapitalize}
@@ -766,14 +793,14 @@ function Field({
     );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (darkMode: boolean) => StyleSheet.create({
     container: {
         flex: 1,
-        backgroundColor: '#F6F4FF',
+        backgroundColor: (darkMode ? '#101018' : '#F6F4FF'),
     },
     centerContainer: {
         flex: 1,
-        backgroundColor: '#F6F4FF',
+        backgroundColor: (darkMode ? '#101018' : '#F6F4FF'),
         justifyContent: 'center',
         alignItems: 'center',
         paddingHorizontal: 30,
@@ -781,7 +808,7 @@ const styles = StyleSheet.create({
 
     errorTitle: {
         marginTop: 16,
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         fontSize: 21,
         fontWeight: '800',
         textAlign: 'center',
@@ -789,7 +816,7 @@ const styles = StyleSheet.create({
 
     errorMessage: {
         marginTop: 8,
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 13,
         lineHeight: 19,
         textAlign: 'center',
@@ -861,16 +888,16 @@ const styles = StyleSheet.create({
     },
 
     introCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 21,
         padding: 16,
         flexDirection: 'row',
         alignItems: 'center',
         shadowColor: '#000',
         shadowOffset: { width: 0, height: 3 },
-        shadowOpacity: 0.05,
+        shadowOpacity: darkMode ? 0 : 0.05,
         shadowRadius: 8,
-        elevation: 2,
+        elevation: darkMode ? 0 : 2,
         marginBottom: 15,
     },
 
@@ -878,7 +905,7 @@ const styles = StyleSheet.create({
         width: 58,
         height: 58,
         borderRadius: 19,
-        backgroundColor: '#EEE7FF',
+        backgroundColor: (darkMode ? '#292440' : '#EEE7FF'),
         justifyContent: 'center',
         alignItems: 'center',
         marginRight: 13,
@@ -891,26 +918,26 @@ const styles = StyleSheet.create({
     pageTitle: {
         fontSize: 18,
         fontWeight: '800',
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
     },
 
     pageSubtitle: {
         fontSize: 12.5,
         lineHeight: 18,
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         marginTop: 4,
     },
 
     sectionCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 21,
         padding: 17,
         marginBottom: 15,
         shadowColor: '#000',
         shadowOffset: { width: 0, height: 3 },
-        shadowOpacity: 0.045,
+        shadowOpacity: darkMode ? 0 : 0.045,
         shadowRadius: 8,
-        elevation: 2,
+        elevation: darkMode ? 0 : 2,
     },
 
     sectionHeader: {
@@ -929,7 +956,7 @@ const styles = StyleSheet.create({
         width: 39,
         height: 39,
         borderRadius: 13,
-        backgroundColor: '#EEE7FF',
+        backgroundColor: (darkMode ? '#292440' : '#EEE7FF'),
         justifyContent: 'center',
         alignItems: 'center',
         marginRight: 10,
@@ -938,11 +965,11 @@ const styles = StyleSheet.create({
     sectionTitle: {
         fontSize: 18,
         fontWeight: '800',
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
     },
 
     helperText: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 12,
         lineHeight: 17,
         marginTop: -7,
@@ -956,19 +983,19 @@ const styles = StyleSheet.create({
     fieldLabel: {
         fontSize: 12.5,
         fontWeight: '700',
-        color: '#30304A',
+        color: (darkMode ? '#FFFFFF' : '#30304A'),
         marginBottom: 7,
     },
 
     input: {
         minHeight: 49,
         borderWidth: 1,
-        borderColor: '#E5E1F0',
+        borderColor: (darkMode ? '#3A3A4A' : '#E5E1F0'),
         borderRadius: 14,
         paddingHorizontal: 13,
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         fontSize: 14,
-        backgroundColor: '#FCFBFF',
+        backgroundColor: (darkMode ? '#242431' : '#FCFBFF'),
     },
 
     multilineInput: {
@@ -986,7 +1013,7 @@ const styles = StyleSheet.create({
     },
 
     imageCountText: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 12,
         fontWeight: '800',
         marginTop: 1,
@@ -1031,13 +1058,13 @@ const styles = StyleSheet.create({
         borderWidth: 1.5,
         borderStyle: 'dashed',
         borderColor: '#B9ADFF',
-        backgroundColor: '#F8F6FF',
+        backgroundColor: (darkMode ? '#15151F' : '#F8F6FF'),
         justifyContent: 'center',
         alignItems: 'center',
     },
 
     addImageText: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 11,
         fontWeight: '700',
         marginTop: 5,
@@ -1061,11 +1088,11 @@ const styles = StyleSheet.create({
 
     componentCard: {
         borderWidth: 1,
-        borderColor: '#EAE6F5',
+        borderColor: (darkMode ? '#3A3A4A' : '#EAE6F5'),
         borderRadius: 17,
         padding: 13,
         marginTop: 12,
-        backgroundColor: '#FCFBFF',
+        backgroundColor: (darkMode ? '#15151F' : '#FCFBFF'),
     },
 
     componentHeader: {
@@ -1093,7 +1120,7 @@ const styles = StyleSheet.create({
         flex: 1,
         fontSize: 15,
         fontWeight: '800',
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
     },
 
     deleteComponent: {
@@ -1138,15 +1165,15 @@ const styles = StyleSheet.create({
         paddingHorizontal: 13,
         borderRadius: 13,
         borderWidth: 1,
-        borderColor: '#D9D1FF',
-        backgroundColor: '#F8F6FF',
+        borderColor: (darkMode ? '#3A3A4A' : '#D9D1FF'),
+        backgroundColor: (darkMode ? '#15151F' : '#F8F6FF'),
         flexDirection: 'row',
         alignItems: 'center',
         gap: 7,
     },
 
     componentImageButtonText: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 12,
         fontWeight: '700',
     },
@@ -1164,8 +1191,8 @@ const styles = StyleSheet.create({
         height: 38,
         borderRadius: 12,
         borderWidth: 1,
-        borderColor: '#DDD8EB',
-        backgroundColor: '#fff',
+        borderColor: (darkMode ? '#3A3A4A' : '#DDD8EB'),
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         justifyContent: 'center',
         alignItems: 'center',
     },
@@ -1176,7 +1203,7 @@ const styles = StyleSheet.create({
     },
 
     sizeChipText: {
-        color: '#444',
+        color: (darkMode ? '#FFFFFF' : '#444'),
         fontSize: 12,
         fontWeight: '700',
     },
@@ -1190,7 +1217,7 @@ const styles = StyleSheet.create({
         flexDirection: 'row',
         alignItems: 'center',
         borderTopWidth: 1,
-        borderTopColor: '#EEEAF5',
+        borderTopColor: (darkMode ? '#3A3A4A' : '#EEEAF5'),
         marginTop: 8,
         paddingTop: 10,
     },
@@ -1198,12 +1225,12 @@ const styles = StyleSheet.create({
     switchTitle: {
         fontSize: 13.5,
         fontWeight: '700',
-        color: '#30304A',
+        color: (darkMode ? '#FFFFFF' : '#30304A'),
     },
 
     switchSubtitle: {
         fontSize: 11.5,
-        color: '#888',
+        color: (darkMode ? '#B8B8C7' : '#888'),
         marginTop: 3,
         lineHeight: 16,
     },
@@ -1223,9 +1250,9 @@ const styles = StyleSheet.create({
         gap: 8,
         shadowColor: '#000',
         shadowOffset: { width: 0, height: 4 },
-        shadowOpacity: 0.12,
+        shadowOpacity: darkMode ? 0 : 0.12,
         shadowRadius: 8,
-        elevation: 4,
+        elevation: darkMode ? 0 : 4,
     },
 
     createButtonDisabled: {
@@ -1239,7 +1266,7 @@ const styles = StyleSheet.create({
     },
 
     bottomNote: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 11.5,
         lineHeight: 17,
         textAlign: 'center',

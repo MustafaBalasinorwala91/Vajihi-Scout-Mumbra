@@ -1,4 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import { useTheme, type AppTheme } from '../../contexts/ThemeContext';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import React, { useState, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -10,9 +12,10 @@ import {
   Image,
   Modal,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import api from '../../services/api';
+import { useAuth } from '../../contexts/AuthContext';
 interface User {
   user_id: string;
   username: string;
@@ -24,167 +27,54 @@ interface User {
 }
 
 export default function ManageMembersScreen() {
-  const router = useRouter();
+  const { user: currentUser } = useAuth();
+  const { theme, darkMode } = useTheme();
+  const styles = makeStyles(theme, darkMode);
+  const insets = useSafeAreaInsets();
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
-  const [selectedUser, setSelectedUser] = useState<User | null>(null);
   const [profileModalVisible, setProfileModalVisible] = useState(false);
   const [profileData, setProfileData] = useState<any>(null);
   const [loadingProfile, setLoadingProfile] = useState(false);
 
-  useEffect(() => {
-    fetchUsers();
-  }, []);
-
-  const fetchUsers = async () => {
-    try {
-      const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
-      const token = await AsyncStorage.getItem('session_token');
-      if (!token) return;
-
-      const response = await fetch(`${BACKEND_URL}/api/users`, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
-      if (response.ok) {
-        const data = await response.json();
-        const members = data.filter((u: User) => u.role !== 'admin');
-        setUsers(members);
-      }
-    } catch (error) {
-      console.error('Failed to fetch users:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
-
+  const [error, setError] = useState('');
+  const lock = useRef(false);
+  const profileRequest = useRef(0);
+  const fetchUsers = useCallback(async (signal?: AbortSignal) => {
+    if (currentUser?.role !== 'admin') { setLoading(false); return; }
+    setError('');
+    try { const { data } = await api.get('/users', { signal }); if (!Array.isArray(data)) throw new Error(); if (!signal?.aborted) setUsers(data.filter((u: User) => u.role !== 'admin')); }
+    catch { if (!signal?.aborted) setError('Unable to load members.'); }
+    finally { if (!signal?.aborted) setLoading(false); }
+  }, [currentUser?.role]);
+  useFocusEffect(useCallback(() => { const c = new AbortController(); void fetchUsers(c.signal); return () => { c.abort(); profileRequest.current++; }; }, [fetchUsers]));
   const viewProfile = async (user: User) => {
-    setSelectedUser(user);
-    setLoadingProfile(true);
-    setProfileModalVisible(true);
-
-    try {
-      const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
-      const token = await AsyncStorage.getItem('session_token');
-      if (!token) return;
-
-      const response = await fetch(
-        `${BACKEND_URL}/api/admin/user-profile/${user.user_id}`,
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-        }
-      );
-      if (response.ok) {
-        const data = await response.json();
-        setProfileData(data);
-      }
-    } catch (error) {
-      console.error('Failed to fetch profile:', error);
-      Alert.alert('Error', 'Failed to load profile');
-    } finally {
-      setLoadingProfile(false);
-    }
+    if (currentUser?.role !== 'admin') return;
+    const request = ++profileRequest.current;
+    setProfileData(null); setLoadingProfile(true); setProfileModalVisible(true);
+    try { const { data } = await api.get(`/admin/user-profile/${encodeURIComponent(user.user_id)}`); if (data?.user?.user_id !== user.user_id) throw new Error(); if (request === profileRequest.current) setProfileData(data); }
+    catch { if (request === profileRequest.current) Alert.alert('Error', 'Failed to load profile'); }
+    finally { if (request === profileRequest.current) setLoadingProfile(false); }
   };
-
   const deleteUser = (user: User) => {
-    Alert.alert(
-      'Delete Member',
-      `Are you sure you want to delete ${user.name}? This will remove all their data including attendance, fees, and uniform assignments.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
-              const token = await AsyncStorage.getItem('session_token');
-              if (!token) return;
-
-              const response = await fetch(
-                `${BACKEND_URL}/api/admin/delete-user/${user.user_id}`,
-                {
-                  method: 'DELETE',
-                  headers: {
-                    Authorization: `Bearer ${token}`,
-                  },
-                }
-              );
-
-              if (response.ok) {
-                Alert.alert('Success', 'Member deleted successfully');
-                fetchUsers();
-              } else {
-                const error = await response.json();
-                Alert.alert('Error', error.detail || 'Failed to delete member');
-              }
-            } catch (error) {
-              console.error('Failed to delete user:', error);
-              Alert.alert('Error', 'Failed to delete member');
-            }
-          },
-        },
-      ]
-    );
-  };
-
-  const assignBadge = async (
-    userId: string,
-    badge: string
-  ) => {
-    try {
-      const BACKEND_URL =
-        process.env.EXPO_PUBLIC_BACKEND_URL;
-
-      const token =
-        await AsyncStorage.getItem(
-          'session_token'
-        );
-      if (!token) return;
-
-      const response = await fetch(
-        `${BACKEND_URL}/api/admin/assign-badge`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            user_id: userId,
-            badge,
-          }),
-        }
-      );
-
-      if (response.ok) {
-        Alert.alert(
-          'Success',
-          `${badge.charAt(0).toUpperCase() + badge.slice(1)} badge assigned!`
-        );
-
-        fetchUsers();
-      } else {
-        Alert.alert(
-          'Error',
-          'Failed to assign badge'
-        );
+    if (currentUser?.role !== 'admin' || user.role === 'admin' || lock.current) return;
+    Alert.alert('Delete Member', `Delete ${user.name}? Account, attendance and member uniform records are removed; historical fees are retained.`, [{ text: 'Cancel', style: 'cancel' }, {
+      text: 'Delete', style: 'destructive', onPress: async () => {
+        if (lock.current) return; lock.current = true;
+        try { await api.delete(`/admin/delete-user/${encodeURIComponent(user.user_id)}`); Alert.alert('Success', 'Member deleted successfully'); }
+        catch { Alert.alert('Error', 'Deletion could not be confirmed.'); }
+        finally { await fetchUsers(); lock.current = false; }
       }
-    } catch (error) {
-      console.error(
-        'Failed to assign badge:',
-        error
-      );
-
-      Alert.alert(
-        'Error',
-        'Failed to assign badge'
-      );
-    }
+    }]);
   };
+  const assignBadge = async (userId: string, badge: string) => {
+    if (currentUser?.role !== 'admin' || lock.current) return; lock.current = true;
+    try { await api.post('/admin/assign-badge', { user_id: userId, badge }); Alert.alert('Success', 'Badge assigned'); }
+    catch { Alert.alert('Error', 'Badge assignment could not be confirmed.'); }
+    finally { await fetchUsers(); lock.current = false; }
+  };
+  const closeProfile = () => { profileRequest.current++; setProfileModalVisible(false); setProfileData(null); };
+  if (currentUser?.role !== 'admin') return <View style={styles.loadingContainer}><Text style={{ color: theme.title }}>Administrator access required.</Text></View>;
   if (loading) {
     return (
       <View style={styles.loadingContainer}>
@@ -199,7 +89,8 @@ export default function ManageMembersScreen() {
         <Text style={styles.headerText}>Total Members: {users.length}</Text>
       </View>
 
-      <ScrollView style={styles.scrollView}>
+      <ScrollView style={styles.scrollView} contentContainerStyle={{ paddingBottom: insets.bottom + 16 }}>
+        {error && <TouchableOpacity onPress={() => { void fetchUsers(); }}><Text style={{ color: theme.danger, padding: 16 }}>{error} Tap to retry.</Text></TouchableOpacity>}
         {users.map((user) => (
           <View key={user.user_id} style={styles.userCard}>
             <View style={styles.userInfo}>
@@ -254,12 +145,12 @@ export default function ManageMembersScreen() {
       </ScrollView>
 
       {/* Profile Modal */}
-      <Modal visible={profileModalVisible} animationType="slide" transparent>
+      <Modal visible={profileModalVisible} animationType="slide" transparent onRequestClose={closeProfile}>
         <View style={styles.modalOverlay}>
           <View style={styles.modalContent}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>Member Profile</Text>
-              <TouchableOpacity onPress={() => setProfileModalVisible(false)}>
+              <TouchableOpacity onPress={closeProfile}>
                 <Ionicons name="close" size={28} color="#666" />
               </TouchableOpacity>
             </View>
@@ -347,33 +238,33 @@ export default function ManageMembersScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (theme: AppTheme, darkMode: boolean) => StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#f5f5f5',
+    backgroundColor: theme.background,
   },
   loadingContainer: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
-    backgroundColor: '#f5f5f5',
+    backgroundColor: theme.background,
   },
   header: {
-    backgroundColor: '#fff',
+    backgroundColor: theme.card,
     padding: 16,
     borderBottomWidth: 1,
-    borderBottomColor: '#eee',
+    borderBottomColor: theme.divider,
   },
   headerText: {
     fontSize: 16,
     fontWeight: '600',
-    color: '#1a1a2e',
+    color: theme.title,
   },
   scrollView: {
     flex: 1,
   },
   userCard: {
-    backgroundColor: '#fff',
+    backgroundColor: theme.card,
     marginHorizontal: 16,
     marginTop: 12,
     padding: 16,
@@ -383,9 +274,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.1,
+    shadowOpacity: darkMode ? 0 : 0.1,
     shadowRadius: 4,
-    elevation: 3,
+    elevation: darkMode ? 0 : 3,
   },
   userInfo: {
     flexDirection: 'row',
@@ -401,7 +292,7 @@ const styles = StyleSheet.create({
     width: 50,
     height: 50,
     borderRadius: 25,
-    backgroundColor: '#f0f0f0',
+    backgroundColor: theme.iconBackground,
     justifyContent: 'center',
     alignItems: 'center',
   },
@@ -412,11 +303,11 @@ const styles = StyleSheet.create({
   userName: {
     fontSize: 16,
     fontWeight: '600',
-    color: '#1a1a2e',
+    color: theme.title,
   },
   userUsername: {
     fontSize: 12,
-    color: '#666',
+    color: theme.subtitle,
     marginTop: 2,
   },
   userTag: {
@@ -439,7 +330,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   modalContent: {
-    backgroundColor: '#fff',
+    backgroundColor: theme.card,
     borderRadius: 16,
     width: '90%',
     maxHeight: '80%',
@@ -450,12 +341,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     padding: 16,
     borderBottomWidth: 1,
-    borderBottomColor: '#eee',
+    borderBottomColor: theme.divider,
   },
   modalTitle: {
     fontSize: 18,
     fontWeight: 'bold',
-    color: '#1a1a2e',
+    color: theme.title,
   },
   modalLoading: {
     padding: 40,
@@ -477,16 +368,16 @@ const styles = StyleSheet.create({
   profileName: {
     fontSize: 20,
     fontWeight: 'bold',
-    color: '#1a1a2e',
+    color: theme.title,
   },
   profileUsername: {
     fontSize: 14,
-    color: '#666',
+    color: theme.subtitle,
     marginTop: 4,
   },
   profilePhone: {
     fontSize: 14,
-    color: '#666',
+    color: theme.subtitle,
     marginTop: 4,
   },
   statsSection: {
@@ -495,7 +386,7 @@ const styles = StyleSheet.create({
   statsTitle: {
     fontSize: 16,
     fontWeight: '600',
-    color: '#1a1a2e',
+    color: theme.title,
     marginBottom: 12,
   },
   statsRow: {
@@ -504,14 +395,14 @@ const styles = StyleSheet.create({
   },
   statCard: {
     flex: 1,
-    backgroundColor: '#f5f5f5',
+    backgroundColor: theme.background,
     padding: 16,
     borderRadius: 12,
     alignItems: 'center',
   },
   statLabel: {
     fontSize: 12,
-    color: '#666',
+    color: theme.subtitle,
   },
   statValue: {
     fontSize: 24,
@@ -525,7 +416,7 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   uniformItem: {
-    backgroundColor: '#f5f5f5',
+    backgroundColor: theme.background,
     padding: 12,
     borderRadius: 8,
     marginBottom: 8,
@@ -533,11 +424,11 @@ const styles = StyleSheet.create({
   uniformName: {
     fontSize: 14,
     fontWeight: '600',
-    color: '#1a1a2e',
+    color: theme.title,
   },
   uniformSize: {
     fontSize: 12,
-    color: '#666',
+    color: theme.subtitle,
     marginTop: 4,
   },
 });

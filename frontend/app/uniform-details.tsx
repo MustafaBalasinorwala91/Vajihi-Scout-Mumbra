@@ -1,6 +1,11 @@
+import { useTheme } from '../contexts/ThemeContext';
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useIsFocused } from "@react-navigation/native";
+import { StatusBar } from "expo-status-bar";
 import React, {
     useCallback,
     useMemo,
+    useRef,
     useState,
 } from 'react';
 
@@ -56,6 +61,7 @@ type UniformComponent = {
     component_id: string;
     name?: string;
     component_name?: string;
+    is_mandatory?: boolean;
     required?: boolean;
     mandatory?: boolean;
     quantity?: number;
@@ -94,7 +100,12 @@ type UniformDetails = {
 };
 
 export default function UniformDetailsScreen() {
+    const { darkMode } = useTheme();
+    const styles = makeStyles(darkMode);
+
     const router = useRouter();
+    const insets = useSafeAreaInsets();
+    const focused = useIsFocused();
 
     const params = useLocalSearchParams<{
         catalog_id?: string | string[];
@@ -201,10 +212,12 @@ export default function UniformDetailsScreen() {
 
     const [deleteVisible, setDeleteVisible] = useState(false);
     const [deleting, setDeleting] = useState(false);
+    const deleteLock = useRef(false);
     const [deleteError, setDeleteError] = useState('');
 
     const deleteUniform = async () => {
-        if (!isAdmin || !catalogId || deleting) return;
+        if (!isAdmin || !catalogId || deleteLock.current) return;
+        deleteLock.current = true;
         setDeleting(true);
         setDeleteError('');
         try {
@@ -222,7 +235,7 @@ export default function UniformDetailsScreen() {
             router.back();
         } catch (err: any) {
             setDeleteError(err?.message || 'Unable to delete uniform.');
-        } finally { setDeleting(false); }
+        } finally { deleteLock.current = false; setDeleting(false); }
     };
 
     const onRefresh = async () => {
@@ -247,8 +260,7 @@ export default function UniformDetailsScreen() {
     const images =
         uniform?.images || [];
 
-    const components =
-        uniform?.components || [];
+    const components = useMemo(() => uniform?.components || [], [uniform?.components]);
 
     const currentAssignment =
         uniform?.my_assignment || null;
@@ -261,23 +273,23 @@ export default function UniformDetailsScreen() {
         if (available <= 0) {
             return {
                 label: 'OUT OF STOCK',
-                background: '#FFEAEA',
-                text: '#FF4D4F',
+                background: (darkMode ? '#3B2028' : '#FFEAEA'),
+                text: (darkMode ? '#FDA4AF' : '#FF4D4F'),
             };
         }
 
         if (available <= 5) {
             return {
                 label: 'LOW STOCK',
-                background: '#FFF3E2',
-                text: '#F59E0B',
+                background: (darkMode ? '#3B2D16' : '#FFF3E2'),
+                text: (darkMode ? '#FCD34D' : '#F59E0B'),
             };
         }
 
         return {
             label: 'AVAILABLE',
-            background: '#E8FFF0',
-            text: '#22B866',
+            background: (darkMode ? '#16382B' : '#E8FFF0'),
+            text: (darkMode ? '#86EFAC' : '#22B866'),
         };
     };
 
@@ -289,8 +301,7 @@ export default function UniformDetailsScreen() {
     const mandatoryComponents =
         components.filter(
             (component) =>
-                component.required === true ||
-                component.mandatory === true
+                (component.is_mandatory ?? component.mandatory ?? component.required ?? true)
         ).length;
 
     const openUniformInventory = () => {
@@ -352,7 +363,7 @@ export default function UniformDetailsScreen() {
             <View
                 style={[
                     styles.statIcon,
-                    { backgroundColor: '#FFFFFF' },
+                    { backgroundColor: (darkMode ? '#1B1B27' : '#FFFFFF') },
                 ]}
             >
                 <Ionicons
@@ -435,17 +446,18 @@ export default function UniformDetailsScreen() {
     if (loading) {
         return (
             <View style={styles.loadingContainer}>
+                {focused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <View style={styles.loadingIcon}>
                     <Ionicons
                         name="shirt-outline"
                         size={36}
-                        color="#6C4DFF"
+                        color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                     />
                 </View>
 
                 <ActivityIndicator
                     size="small"
-                    color="#6C4DFF"
+                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                     style={{
                         marginTop: 18,
                     }}
@@ -461,11 +473,12 @@ export default function UniformDetailsScreen() {
     if (error || !uniform) {
         return (
             <View style={styles.errorContainer}>
+                {focused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <View style={styles.errorIcon}>
                     <Ionicons
                         name="alert-circle-outline"
                         size={40}
-                        color="#FF4D4F"
+                        color={(darkMode ? '#FDA4AF' : "#FF4D4F")}
                     />
                 </View>
 
@@ -510,7 +523,7 @@ export default function UniformDetailsScreen() {
                         refreshing={refreshing}
                         onRefresh={onRefresh}
                         colors={['#5B3DF5']}
-                        tintColor="#5B3DF5"
+                        tintColor={(darkMode ? '#B5A8FF' : "#5B3DF5")}
                     />
                 }
                 contentContainerStyle={
@@ -532,8 +545,9 @@ export default function UniformDetailsScreen() {
                         x: 1,
                         y: 1,
                     }}
-                    style={styles.header}
+                    style={[styles.header, { paddingTop: insets.top + 16 }]}
                 >
+                    {focused && <StatusBar style="light" />}
                     <View style={styles.headerTop}>
                         <TouchableOpacity
                             activeOpacity={0.7}
@@ -600,7 +614,7 @@ export default function UniformDetailsScreen() {
                                 <Ionicons
                                     name="shirt-outline"
                                     size={72}
-                                    color="#6C4DFF"
+                                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                 />
                             </View>
                         )}
@@ -694,7 +708,7 @@ export default function UniformDetailsScreen() {
                                 <Ionicons
                                     name="star"
                                     size={13}
-                                    color="#F59E0B"
+                                    color={(darkMode ? '#FCD34D' : "#F59E0B")}
                                 />
 
                                 <Text
@@ -724,7 +738,7 @@ export default function UniformDetailsScreen() {
                                 <Ionicons
                                     name="information-circle-outline"
                                     size={22}
-                                    color="#6C4DFF"
+                                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                 />
                             </View>
 
@@ -757,32 +771,32 @@ export default function UniformDetailsScreen() {
                             'cube-outline',
                             total,
                             'Total',
-                            '#EAF3FF',
-                            '#2878D8'
+                            (darkMode ? '#1C304C' : '#EAF3FF'),
+                            (darkMode ? '#93C5FD' : '#2878D8')
                         )}
 
                         {renderStat(
                             'checkmark-circle-outline',
                             available,
                             'Available',
-                            '#E9FFF2',
-                            '#22B866'
+                            (darkMode ? '#16382B' : '#E9FFF2'),
+                            (darkMode ? '#86EFAC' : '#22B866')
                         )}
 
                         {renderStat(
                             'people-outline',
                             assigned,
                             'Assigned',
-                            '#FFF4E4',
-                            '#F59E0B'
+                            (darkMode ? '#3B2D16' : '#FFF4E4'),
+                            (darkMode ? '#FCD34D' : '#F59E0B')
                         )}
 
                         {renderStat(
                             'warning-outline',
                             notUsable,
                             'Not Usable',
-                            '#FFEAEA',
-                            '#FF4D4F'
+                            (darkMode ? '#3B2028' : '#FFEAEA'),
+                            (darkMode ? '#FDA4AF' : '#FF4D4F')
                         )}
                     </View>
                 </View>
@@ -817,7 +831,7 @@ export default function UniformDetailsScreen() {
                             <Ionicons
                                 name="shirt-outline"
                                 size={34}
-                                color="#8A75E8"
+                                color={(darkMode ? '#B5A8FF' : "#8A75E8")}
                             />
 
                             <Text
@@ -861,7 +875,7 @@ export default function UniformDetailsScreen() {
                                             <Ionicons
                                                 name="shirt-outline"
                                                 size={21}
-                                                color="#6C4DFF"
+                                                color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                             />
                                         </View>
 
@@ -878,18 +892,15 @@ export default function UniformDetailsScreen() {
                                                 {item.componentName}
                                             </Text>
 
-                                            {(item.component
-                                                .required ||
-                                                item.component
-                                                    .mandatory) && (
-                                                    <Text
-                                                        style={
-                                                            styles.requiredText
-                                                        }
-                                                    >
-                                                        Required
-                                                    </Text>
-                                                )}
+                                            {(item.component.is_mandatory ?? item.component.mandatory ?? item.component.required ?? true) && (
+                                                <Text
+                                                    style={
+                                                        styles.requiredText
+                                                    }
+                                                >
+                                                    Required
+                                                </Text>
+                                            )}
                                         </View>
                                     </View>
 
@@ -930,7 +941,7 @@ export default function UniformDetailsScreen() {
                                                     styles.componentValue,
                                                     {
                                                         color:
-                                                            '#22B866',
+                                                            (darkMode ? '#86EFAC' : '#22B866'),
                                                     },
                                                 ]}
                                             >
@@ -958,7 +969,7 @@ export default function UniformDetailsScreen() {
                                                     styles.componentValue,
                                                     {
                                                         color:
-                                                            '#F59E0B',
+                                                            (darkMode ? '#FCD34D' : '#F59E0B'),
                                                     },
                                                 ]}
                                             >
@@ -986,7 +997,7 @@ export default function UniformDetailsScreen() {
                                                     styles.componentValue,
                                                     {
                                                         color:
-                                                            '#FF4D4F',
+                                                            (darkMode ? '#FDA4AF' : '#FF4D4F'),
                                                     },
                                                 ]}
                                             >
@@ -1077,7 +1088,7 @@ export default function UniformDetailsScreen() {
                                     <Ionicons
                                         name="person-outline"
                                         size={23}
-                                        color="#6C4DFF"
+                                        color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                     />
                                 </View>
 
@@ -1165,14 +1176,14 @@ export default function UniformDetailsScreen() {
                             Management
                         </Text>
                         <TouchableOpacity style={styles.secondaryAction} onPress={() => router.push({ pathname: '/uniform-edit', params: { catalog_id: catalogId } } as any)}>
-                            <View style={styles.secondaryActionIcon}><Ionicons name="create-outline" size={23} color="#6C4DFF" /></View>
+                            <View style={styles.secondaryActionIcon}><Ionicons name="create-outline" size={23} color={(darkMode ? '#B5A8FF' : "#6C4DFF")} /></View>
                             <View style={{ flex: 1 }}><Text style={styles.secondaryActionTitle}>Edit Uniform</Text><Text style={styles.secondaryActionSubtitle}>Update catalogue details and components</Text></View>
-                            <Ionicons name="chevron-forward" size={22} color="#777" />
+                            <Ionicons name="chevron-forward" size={22} color={(darkMode ? '#B8B8C7' : "#777")} />
                         </TouchableOpacity>
                         {isAdmin && <TouchableOpacity style={styles.secondaryAction} onPress={() => { setDeleteError(''); setDeleteVisible(true); }}>
-                            <View style={[styles.secondaryActionIcon, { backgroundColor: '#FEE2E2' }]}><Ionicons name="trash-outline" size={23} color="#DC2626" /></View>
-                            <View style={{ flex: 1 }}><Text style={[styles.secondaryActionTitle, { color: '#DC2626' }]}>Delete Uniform</Text><Text style={styles.secondaryActionSubtitle}>Admin only · stock records must not exist</Text></View>
-                            <Ionicons name="chevron-forward" size={22} color="#DC2626" />
+                            <View style={[styles.secondaryActionIcon, { backgroundColor: (darkMode ? '#3B2028' : '#FEE2E2') }]}><Ionicons name="trash-outline" size={23} color={(darkMode ? '#FDA4AF' : "#DC2626")} /></View>
+                            <View style={{ flex: 1 }}><Text style={[styles.secondaryActionTitle, { color: (darkMode ? '#FDA4AF' : '#DC2626') }]}>Delete Uniform</Text><Text style={styles.secondaryActionSubtitle}>Admin only · stock records must not exist</Text></View>
+                            <Ionicons name="chevron-forward" size={22} color={(darkMode ? '#FDA4AF' : "#DC2626")} />
                         </TouchableOpacity>}
 
                         <TouchableOpacity
@@ -1186,7 +1197,7 @@ export default function UniformDetailsScreen() {
                                 <Ionicons
                                     name="cube-outline"
                                     size={23}
-                                    color="#6C4DFF"
+                                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                 />
                             </View>
 
@@ -1215,7 +1226,7 @@ export default function UniformDetailsScreen() {
                             <Ionicons
                                 name="chevron-forward"
                                 size={22}
-                                color="#777"
+                                color={(darkMode ? '#B8B8C7' : "#777")}
                             />
                         </TouchableOpacity>
 
@@ -1278,7 +1289,7 @@ export default function UniformDetailsScreen() {
                                 <Ionicons
                                     name="people-outline"
                                     size={23}
-                                    color="#6C4DFF"
+                                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                 />
                             </View>
 
@@ -1307,7 +1318,7 @@ export default function UniformDetailsScreen() {
                             <Ionicons
                                 name="chevron-forward"
                                 size={22}
-                                color="#777"
+                                color={(darkMode ? '#B8B8C7' : "#777")}
                             />
                         </TouchableOpacity>
                     </View>
@@ -1317,12 +1328,12 @@ export default function UniformDetailsScreen() {
             </ScrollView>
             <Modal visible={deleteVisible && isAdmin} transparent animationType="fade" onRequestClose={() => { if (!deleting) setDeleteVisible(false); }}>
                 <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', padding: 24 }}>
-                    <View style={{ backgroundColor: '#fff', borderRadius: 20, padding: 22 }}>
-                        <Text style={{ fontSize: 21, fontWeight: '800', color: '#DC2626' }}>Delete Uniform?</Text>
-                        <Text style={{ marginVertical: 14, color: '#333' }}>Delete {uniform?.name}? This cannot be undone. The server will reject deletion if stock records exist.</Text>
-                        {!!deleteError && <Text style={{ color: '#DC2626', marginBottom: 12 }}>{deleteError}</Text>}
+                    <View style={{ backgroundColor: (darkMode ? '#1B1B27' : '#fff'), borderRadius: 20, padding: 22 }}>
+                        <Text style={{ fontSize: 21, fontWeight: '800', color: (darkMode ? '#FDA4AF' : '#DC2626') }}>Delete Uniform?</Text>
+                        <Text style={{ marginVertical: 14, color: (darkMode ? '#FFFFFF' : '#333') }}>Delete {uniform?.name}? This cannot be undone. The server will reject deletion if stock records exist.</Text>
+                        {!!deleteError && <Text style={{ color: (darkMode ? '#FDA4AF' : '#DC2626'), marginBottom: 12 }}>{deleteError}</Text>}
                         <View style={{ flexDirection: 'row', gap: 12 }}>
-                            <TouchableOpacity disabled={deleting} onPress={() => setDeleteVisible(false)} style={{ flex: 1, padding: 14, backgroundColor: '#EEE7FF', borderRadius: 12 }}><Text style={{ textAlign: 'center', color: '#5B3DF5', fontWeight: '700' }}>Cancel</Text></TouchableOpacity>
+                            <TouchableOpacity disabled={deleting} onPress={() => setDeleteVisible(false)} style={{ flex: 1, padding: 14, backgroundColor: (darkMode ? '#292440' : '#EEE7FF'), borderRadius: 12 }}><Text style={{ textAlign: 'center', color: (darkMode ? '#B5A8FF' : '#5B3DF5'), fontWeight: '700' }}>Cancel</Text></TouchableOpacity>
                             <TouchableOpacity disabled={deleting} onPress={deleteUniform} style={{ flex: 1, padding: 14, backgroundColor: '#DC2626', borderRadius: 12 }}>{deleting ? <ActivityIndicator color="#fff" /> : <Text style={{ textAlign: 'center', color: '#fff', fontWeight: '700' }}>Delete</Text>}</TouchableOpacity>
                         </View>
                     </View>
@@ -1339,10 +1350,10 @@ export default function UniformDetailsScreen() {
     );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (darkMode: boolean) => StyleSheet.create({
     container: {
         flex: 1,
-        backgroundColor: '#F6F4FF',
+        backgroundColor: (darkMode ? '#101018' : '#F6F4FF'),
     },
 
     scrollContent: {
@@ -1396,7 +1407,7 @@ const styles = StyleSheet.create({
     mainImageContainer: {
         height: 255,
         borderRadius: 27,
-        backgroundColor: '#EEE7FF',
+        backgroundColor: (darkMode ? '#292440' : '#EEE7FF'),
         overflow: 'hidden',
         position: 'relative',
     },
@@ -1468,13 +1479,13 @@ const styles = StyleSheet.create({
     },
 
     uniformName: {
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         fontSize: 26,
         fontWeight: '800',
     },
 
     categoryText: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 13,
         fontWeight: '700',
         marginTop: 4,
@@ -1484,7 +1495,7 @@ const styles = StyleSheet.create({
         flexDirection: 'row',
         alignItems: 'center',
         gap: 5,
-        backgroundColor: '#FFF4D9',
+        backgroundColor: (darkMode ? '#3B2D16' : '#FFF4D9'),
         paddingHorizontal: 10,
         paddingVertical: 7,
         borderRadius: 13,
@@ -1492,13 +1503,13 @@ const styles = StyleSheet.create({
     },
 
     mandatoryText: {
-        color: '#C27A00',
+        color: (darkMode ? '#FCD34D' : '#C27A00'),
         fontSize: 10,
         fontWeight: '800',
     },
 
     description: {
-        color: '#686879',
+        color: (darkMode ? '#B8B8C7' : '#686879'),
         fontSize: 14,
         lineHeight: 21,
         marginTop: 10,
@@ -1506,7 +1517,7 @@ const styles = StyleSheet.create({
 
     guideCard: {
         marginTop: 14,
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         borderRadius: 17,
         padding: 14,
         flexDirection: 'row',
@@ -1517,33 +1528,33 @@ const styles = StyleSheet.create({
         width: 39,
         height: 39,
         borderRadius: 13,
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         justifyContent: 'center',
         alignItems: 'center',
         marginRight: 11,
     },
 
     guideTitle: {
-        color: '#28204A',
+        color: (darkMode ? '#FFFFFF' : '#28204A'),
         fontSize: 14,
         fontWeight: '800',
     },
 
     guideText: {
-        color: '#6D6780',
+        color: (darkMode ? '#B8B8C7' : '#6D6780'),
         fontSize: 12.5,
         lineHeight: 18,
         marginTop: 3,
     },
 
     sectionTitle: {
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         fontSize: 21,
         fontWeight: '800',
     },
 
     sectionSubtitle: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 12.5,
         marginTop: 3,
     },
@@ -1583,24 +1594,24 @@ const styles = StyleSheet.create({
     },
 
     statLabel: {
-        color: '#696979',
+        color: (darkMode ? '#B8B8C7' : '#696979'),
         fontSize: 11,
         fontWeight: '600',
         marginTop: 1,
     },
 
     componentCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 21,
         padding: 15,
         marginTop: 11,
-        elevation: 2,
+        elevation: darkMode ? 0 : 2,
         shadowColor: '#000',
         shadowOffset: {
             width: 0,
             height: 3,
         },
-        shadowOpacity: 0.05,
+        shadowOpacity: darkMode ? 0 : 0.05,
         shadowRadius: 7,
     },
 
@@ -1613,20 +1624,20 @@ const styles = StyleSheet.create({
         width: 43,
         height: 43,
         borderRadius: 14,
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         justifyContent: 'center',
         alignItems: 'center',
         marginRight: 11,
     },
 
     componentName: {
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         fontSize: 16,
         fontWeight: '800',
     },
 
     requiredText: {
-        color: '#F59E0B',
+        color: (darkMode ? '#FCD34D' : '#F59E0B'),
         fontSize: 10.5,
         fontWeight: '700',
         marginTop: 2,
@@ -1635,7 +1646,7 @@ const styles = StyleSheet.create({
     componentStats: {
         flexDirection: 'row',
         marginTop: 14,
-        backgroundColor: '#F8F7FC',
+        backgroundColor: (darkMode ? '#15151F' : '#F8F7FC'),
         borderRadius: 14,
         paddingVertical: 9,
     },
@@ -1646,13 +1657,13 @@ const styles = StyleSheet.create({
     },
 
     componentValue: {
-        color: '#2878D8',
+        color: (darkMode ? '#93C5FD' : '#2878D8'),
         fontSize: 15,
         fontWeight: '800',
     },
 
     componentLabel: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 9,
         marginTop: 2,
     },
@@ -1662,7 +1673,7 @@ const styles = StyleSheet.create({
     },
 
     sizesTitle: {
-        color: '#555',
+        color: (darkMode ? '#B8B8C7' : '#555'),
         fontSize: 11,
         fontWeight: '700',
         marginBottom: 7,
@@ -1675,20 +1686,20 @@ const styles = StyleSheet.create({
     },
 
     sizeChip: {
-        backgroundColor: '#EEE9FF',
+        backgroundColor: (darkMode ? '#292440' : '#EEE9FF'),
         paddingHorizontal: 11,
         paddingVertical: 7,
         borderRadius: 10,
     },
 
     sizeText: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 11,
         fontWeight: '800',
     },
 
     emptyComponentCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 21,
         paddingVertical: 35,
         paddingHorizontal: 25,
@@ -1697,14 +1708,14 @@ const styles = StyleSheet.create({
     },
 
     emptyComponentTitle: {
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         fontSize: 16,
         fontWeight: '800',
         marginTop: 10,
     },
 
     emptyComponentText: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 12.5,
         textAlign: 'center',
         lineHeight: 18,
@@ -1712,7 +1723,7 @@ const styles = StyleSheet.create({
     },
 
     assignmentCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 21,
         padding: 15,
         marginTop: 12,
@@ -1727,20 +1738,20 @@ const styles = StyleSheet.create({
         width: 45,
         height: 45,
         borderRadius: 14,
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         justifyContent: 'center',
         alignItems: 'center',
         marginRight: 11,
     },
 
     assignmentTitle: {
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         fontSize: 15,
         fontWeight: '800',
     },
 
     assignmentDate: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 11.5,
         marginTop: 3,
     },
@@ -1752,11 +1763,11 @@ const styles = StyleSheet.create({
     },
 
     activeStatus: {
-        backgroundColor: '#E8FFF0',
+        backgroundColor: (darkMode ? '#16382B' : '#E8FFF0'),
     },
 
     returnedStatus: {
-        backgroundColor: '#F0F0F0',
+        backgroundColor: (darkMode ? '#15151F' : '#F0F0F0'),
     },
 
     assignmentStatusText: {
@@ -1765,21 +1776,21 @@ const styles = StyleSheet.create({
     },
 
     activeStatusText: {
-        color: '#22B866',
+        color: (darkMode ? '#86EFAC' : '#22B866'),
     },
 
     returnedStatusText: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
     },
 
     assignmentNotes: {
-        color: '#666',
+        color: (darkMode ? '#B8B8C7' : '#666'),
         fontSize: 12.5,
         lineHeight: 18,
         marginTop: 12,
         paddingTop: 10,
         borderTopWidth: 1,
-        borderTopColor: '#F0EEF5',
+        borderTopColor: (darkMode ? '#3A3A4A' : '#F0EEF5'),
     },
 
     primaryAction: {
@@ -1815,39 +1826,39 @@ const styles = StyleSheet.create({
 
     secondaryAction: {
         marginTop: 10,
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 19,
         padding: 15,
         flexDirection: 'row',
         alignItems: 'center',
-        elevation: 2,
+        elevation: darkMode ? 0 : 2,
     },
 
     secondaryActionIcon: {
         width: 43,
         height: 43,
         borderRadius: 14,
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         justifyContent: 'center',
         alignItems: 'center',
         marginRight: 12,
     },
 
     secondaryActionTitle: {
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         fontSize: 15,
         fontWeight: '800',
     },
 
     secondaryActionSubtitle: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 11.5,
         marginTop: 3,
     },
 
     loadingContainer: {
         flex: 1,
-        backgroundColor: '#F6F4FF',
+        backgroundColor: (darkMode ? '#101018' : '#F6F4FF'),
         justifyContent: 'center',
         alignItems: 'center',
     },
@@ -1856,21 +1867,21 @@ const styles = StyleSheet.create({
         width: 78,
         height: 78,
         borderRadius: 25,
-        backgroundColor: '#EEE7FF',
+        backgroundColor: (darkMode ? '#292440' : '#EEE7FF'),
         justifyContent: 'center',
         alignItems: 'center',
     },
 
     loadingText: {
         marginTop: 12,
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 15,
         fontWeight: '600',
     },
 
     errorContainer: {
         flex: 1,
-        backgroundColor: '#F6F4FF',
+        backgroundColor: (darkMode ? '#101018' : '#F6F4FF'),
         justifyContent: 'center',
         alignItems: 'center',
         paddingHorizontal: 35,
@@ -1880,7 +1891,7 @@ const styles = StyleSheet.create({
         width: 78,
         height: 78,
         borderRadius: 25,
-        backgroundColor: '#FFEAEA',
+        backgroundColor: (darkMode ? '#3B2028' : '#FFEAEA'),
         justifyContent: 'center',
         alignItems: 'center',
     },
@@ -1889,13 +1900,13 @@ const styles = StyleSheet.create({
         marginTop: 17,
         fontSize: 21,
         fontWeight: '800',
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
     },
 
     errorMessage: {
         marginTop: 8,
         fontSize: 13,
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         textAlign: 'center',
         lineHeight: 19,
     },
@@ -1921,7 +1932,7 @@ const styles = StyleSheet.create({
     },
 
     backErrorText: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontWeight: '700',
         fontSize: 14,
     },

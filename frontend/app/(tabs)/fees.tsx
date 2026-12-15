@@ -1,4 +1,7 @@
 
+import { useTheme } from '../../contexts/ThemeContext';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useIsFocused } from '@react-navigation/native';
 import { useAuth } from '../../contexts/AuthContext';
 
 import React, {
@@ -17,6 +20,7 @@ import {
   ActivityIndicator,
   Image,
   Linking,
+  StatusBar,
 } from 'react-native';
 
 import { LinearGradient } from 'expo-linear-gradient';
@@ -40,6 +44,10 @@ import {
 export default function FeesScreen() {
 
   const { user } = useAuth();
+  const { theme, darkMode } = useTheme();
+  const insets = useSafeAreaInsets();
+  const focused = useIsFocused();
+  const styles = useMemo(() => createStyles(theme, darkMode), [theme, darkMode]);
   const router = useRouter();
 
   const canManageFees =
@@ -77,6 +85,8 @@ export default function FeesScreen() {
     useCallback(() => {
 
       let active = true;
+      // Refresh generation intentionally triggers a new load.
+      void refreshKey;
 
       const loadData = async () => {
 
@@ -168,7 +178,7 @@ export default function FeesScreen() {
       ? annualData
       : null;
 
-  const records = currentData?.fees ?? [];
+  const records = useMemo(() => currentData?.fees ?? [], [currentData]);
 
   const summary = currentData?.summary;
 
@@ -345,26 +355,26 @@ export default function FeesScreen() {
 
       case 'paid':
         return {
-          backgroundColor: '#DCFCE7',
-          color: '#047857',
+          backgroundColor: theme.successBackground,
+          color: theme.success,
         };
 
       case 'due':
         return {
-          backgroundColor: '#FEE2E2',
-          color: '#B91C1C',
+          backgroundColor: theme.dangerBackground,
+          color: theme.danger,
         };
 
       case 'deleted':
         return {
-          backgroundColor: '#FEF3C7',
-          color: '#92400E',
+          backgroundColor: theme.warningBackground,
+          color: theme.warning,
         };
 
       default:
         return {
-          backgroundColor: '#E5E7EB',
-          color: '#6B7280',
+          backgroundColor: theme.disabledBackground,
+          color: theme.disabled,
         };
     }
   };
@@ -377,21 +387,22 @@ export default function FeesScreen() {
   return (
 
     <View style={styles.container}>
+      {focused && <StatusBar barStyle="light-content" />}
 
       <ScrollView
 
         showsVerticalScrollIndicator={false}
 
         contentContainerStyle={
-          styles.scrollContent
+          [styles.scrollContent, { paddingBottom: Math.max(24, insets.bottom + 16) }]
         }
 
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
             onRefresh={onRefresh}
-            colors={['#5B3DF5']}
-            tintColor="#5B3DF5"
+            colors={[theme.accent]}
+            tintColor={theme.accent}
           />
         }
       >
@@ -400,7 +411,7 @@ export default function FeesScreen() {
 
         <LinearGradient
           colors={['#2B145A', '#5B3DF5']}
-          style={styles.header}
+          style={[styles.header, { paddingTop: insets.top + 16 }]}
         >
 
           <View style={styles.headerTop}>
@@ -480,7 +491,7 @@ export default function FeesScreen() {
           <TouchableOpacity
             style={styles.manageButton}
             onPress={() =>
-              router.push('../admin/manage-fees')
+              router.push('/admin/manage-fees')
             }
           >
 
@@ -509,7 +520,7 @@ export default function FeesScreen() {
             <Ionicons
               name="chevron-forward"
               size={22}
-              color="#5B3DF5"
+              color={theme.accent}
             />
 
           </TouchableOpacity>
@@ -550,7 +561,7 @@ export default function FeesScreen() {
 
             <ActivityIndicator
               size="large"
-              color="#5B3DF5"
+              color={theme.accent}
             />
 
             <Text style={styles.loadingText}>
@@ -572,7 +583,7 @@ export default function FeesScreen() {
                 <Ionicons
                   name="information-circle-outline"
                   size={24}
-                  color="#92400E"
+                  color={theme.warning}
                 />
 
                 <Text style={styles.noticeText}>
@@ -829,7 +840,7 @@ export default function FeesScreen() {
                     <Ionicons
                       name="checkmark-circle-outline"
                       size={44}
-                      color="#059669"
+                      color={theme.success}
                     />
 
                     <Text style={styles.emptyTitle}>
@@ -914,8 +925,8 @@ export default function FeesScreen() {
                                 size={21}
                                 color={
                                   isSelected
-                                    ? '#5B3DF5'
-                                    : '#9CA3AF'
+                                    ? theme.accent
+                                    : theme.subtitle
                                 }
                               />
 
@@ -1006,7 +1017,7 @@ export default function FeesScreen() {
                         <Ionicons
                           name="business-outline"
                           size={23}
-                          color="#5B3DF5"
+                          color={theme.accent}
                         />
 
                         <Text style={styles.paymentTitle}>
@@ -1076,7 +1087,7 @@ export default function FeesScreen() {
                         <Ionicons
                           name="qr-code-outline"
                           size={23}
-                          color="#5B3DF5"
+                          color={theme.accent}
                         />
 
                         <Text style={styles.paymentTitle}>
@@ -1245,11 +1256,11 @@ export default function FeesScreen() {
 // STYLES
 // ========================================
 
-const styles = StyleSheet.create({
+const createStyles = (theme: ReturnType<typeof useTheme>['theme'], darkMode: boolean) => StyleSheet.create({
 
   container: {
     flex: 1,
-    backgroundColor: '#F5F6FA',
+    backgroundColor: darkMode ? theme.background : '#F5F6FA',
   },
 
   scrollContent: {
@@ -1316,11 +1327,11 @@ const styles = StyleSheet.create({
     marginTop: 18,
     padding: 16,
     borderRadius: 20,
-    backgroundColor: '#FFFFFF',
+    backgroundColor: darkMode ? theme.card : '#FFFFFF',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
-    elevation: 3,
+    elevation: darkMode ? 0 : 3,
   },
 
   manageIcon: {
@@ -1335,12 +1346,12 @@ const styles = StyleSheet.create({
   manageTitle: {
     fontSize: 17,
     fontWeight: '700',
-    color: '#312E81',
+    color: darkMode ? theme.accent : '#312E81',
   },
 
   manageSubtitle: {
     fontSize: 12,
-    color: '#6B7280',
+    color: darkMode ? theme.subtitle : '#6B7280',
     marginTop: 4,
   },
 
@@ -1356,7 +1367,7 @@ const styles = StyleSheet.create({
     borderRadius: 22,
     padding: 16,
     minWidth: 0,
-    elevation: 4,
+    elevation: darkMode ? 0 : 4,
   },
 
   summaryLabel: {
@@ -1379,7 +1390,7 @@ const styles = StyleSheet.create({
   },
 
   card: {
-    backgroundColor: '#FFFFFF',
+    backgroundColor: darkMode ? theme.card : '#FFFFFF',
     marginHorizontal: 18,
     marginTop: 18,
     padding: 18,
@@ -1389,9 +1400,9 @@ const styles = StyleSheet.create({
       width: 0,
       height: 3,
     },
-    shadowOpacity: 0.06,
+    shadowOpacity: darkMode ? 0 : 0.06,
     shadowRadius: 8,
-    elevation: 2,
+    elevation: darkMode ? 0 : 2,
   },
 
   totalRow: {
@@ -1404,36 +1415,36 @@ const styles = StyleSheet.create({
   secondaryText: {
     flex: 1,
     fontSize: 13,
-    color: '#6B7280',
+    color: darkMode ? theme.subtitle : '#6B7280',
   },
 
   totalAmount: {
     fontSize: 18,
     fontWeight: '800',
-    color: '#312E81',
+    color: darkMode ? theme.accent : '#312E81',
   },
 
   outstandingAmount: {
     fontSize: 16,
     fontWeight: '700',
-    color: '#DC2626',
+    color: darkMode ? theme.danger : '#DC2626',
   },
 
   separator: {
     height: 1,
-    backgroundColor: '#F0F0F5',
+    backgroundColor: darkMode ? theme.divider : '#F0F0F5',
     marginVertical: 14,
   },
 
   sectionTitle: {
     fontSize: 20,
     fontWeight: '800',
-    color: '#16162E',
+    color: darkMode ? theme.title : '#16162E',
   },
 
   sectionSubtitle: {
     fontSize: 13,
-    color: '#6B7280',
+    color: darkMode ? theme.subtitle : '#6B7280',
     marginTop: 6,
     lineHeight: 20,
   },
@@ -1441,7 +1452,7 @@ const styles = StyleSheet.create({
   tableHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#F3F0FF',
+    backgroundColor: darkMode ? theme.iconBackground : '#F3F0FF',
     borderRadius: 10,
     paddingHorizontal: 10,
     paddingVertical: 13,
@@ -1451,7 +1462,7 @@ const styles = StyleSheet.create({
   tableHeaderText: {
     fontSize: 12,
     fontWeight: '700',
-    color: '#5B3DF5',
+    color: darkMode ? theme.accent : '#5B3DF5',
   },
 
   tableRow: {
@@ -1460,19 +1471,19 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 15,
     borderBottomWidth: 1,
-    borderBottomColor: '#F0F0F5',
+    borderBottomColor: darkMode ? theme.divider : '#F0F0F5',
   },
 
   monthText: {
     fontSize: 14,
     fontWeight: '600',
-    color: '#1F2937',
+    color: darkMode ? theme.title : '#1F2937',
   },
 
   monthAmount: {
     fontSize: 13,
     fontWeight: '600',
-    color: '#374151',
+    color: darkMode ? theme.title : '#374151',
   },
 
   amountColumn: {
@@ -1500,7 +1511,7 @@ const styles = StyleSheet.create({
 
   recordNote: {
     fontSize: 10,
-    color: '#6B7280',
+    color: darkMode ? theme.subtitle : '#6B7280',
     marginTop: 5,
   },
 
@@ -1512,13 +1523,13 @@ const styles = StyleSheet.create({
   },
 
   actionText: {
-    color: '#5B3DF5',
+    color: darkMode ? theme.accent : '#5B3DF5',
     fontSize: 13,
     fontWeight: '700',
   },
 
   clearText: {
-    color: '#6B7280',
+    color: darkMode ? theme.subtitle : '#6B7280',
     fontSize: 13,
     fontWeight: '600',
   },
@@ -1532,16 +1543,16 @@ const styles = StyleSheet.create({
   monthOption: {
     width: '31.5%',
     borderWidth: 1,
-    borderColor: '#E5E7EB',
+    borderColor: darkMode ? theme.inputBorder : '#E5E7EB',
     borderRadius: 14,
     padding: 11,
     marginBottom: 10,
-    backgroundColor: '#FAFAFC',
+    backgroundColor: darkMode ? theme.input : '#FAFAFC',
   },
 
   monthOptionSelected: {
-    borderColor: '#7C3AED',
-    backgroundColor: '#F3EDFF',
+    borderColor: darkMode ? theme.accent : '#7C3AED',
+    backgroundColor: darkMode ? theme.iconBackground : '#F3EDFF',
   },
 
   monthOptionTop: {
@@ -1553,18 +1564,18 @@ const styles = StyleSheet.create({
   optionMonth: {
     fontSize: 13,
     fontWeight: '700',
-    color: '#374151',
+    color: darkMode ? theme.title : '#374151',
   },
 
   optionAmount: {
-    color: '#5B3DF5',
+    color: darkMode ? theme.accent : '#5B3DF5',
     fontSize: 15,
     fontWeight: '700',
     marginTop: 10,
   },
 
   calculatorTotal: {
-    backgroundColor: '#F3EDFF',
+    backgroundColor: darkMode ? theme.iconBackground : '#F3EDFF',
     padding: 18,
     borderRadius: 18,
     marginTop: 10,
@@ -1572,26 +1583,26 @@ const styles = StyleSheet.create({
 
   calculatorLabel: {
     fontSize: 13,
-    color: '#6D28D9',
+    color: darkMode ? theme.accent : '#6D28D9',
     fontWeight: '600',
   },
 
   calculatorAmount: {
     fontSize: 32,
     fontWeight: '800',
-    color: '#5B3DF5',
+    color: darkMode ? theme.accent : '#5B3DF5',
     marginTop: 6,
   },
 
   helperText: {
-    color: '#6B7280',
+    color: darkMode ? theme.subtitle : '#6B7280',
     fontSize: 12,
     lineHeight: 19,
     marginTop: 10,
   },
 
   paymentSection: {
-    backgroundColor: '#F8F7FF',
+    backgroundColor: darkMode ? theme.surface : '#F8F7FF',
     borderRadius: 16,
     padding: 16,
     marginTop: 18,
@@ -1607,19 +1618,19 @@ const styles = StyleSheet.create({
   paymentTitle: {
     fontSize: 16,
     fontWeight: '700',
-    color: '#312E81',
+    color: darkMode ? theme.accent : '#312E81',
   },
 
   detailLabel: {
     fontSize: 12,
-    color: '#6B7280',
+    color: darkMode ? theme.subtitle : '#6B7280',
     marginTop: 13,
   },
 
   detailValue: {
     fontSize: 15,
     fontWeight: '600',
-    color: '#1F2937',
+    color: darkMode ? theme.title : '#1F2937',
     marginTop: 4,
   },
 
@@ -1636,7 +1647,7 @@ const styles = StyleSheet.create({
   },
 
   instructions: {
-    backgroundColor: '#F9FAFB',
+    backgroundColor: darkMode ? theme.surface : '#F9FAFB',
     padding: 15,
     borderRadius: 14,
     marginTop: 18,
@@ -1645,14 +1656,14 @@ const styles = StyleSheet.create({
   instructionsTitle: {
     fontSize: 14,
     fontWeight: '700',
-    color: '#374151',
+    color: darkMode ? theme.title : '#374151',
     marginBottom: 8,
   },
 
   instructionText: {
     fontSize: 13,
     lineHeight: 21,
-    color: '#6B7280',
+    color: darkMode ? theme.subtitle : '#6B7280',
     marginTop: 5,
   },
 
@@ -1680,13 +1691,13 @@ const styles = StyleSheet.create({
   },
 
   loadingText: {
-    color: '#6B7280',
+    color: darkMode ? theme.subtitle : '#6B7280',
     fontSize: 14,
     marginTop: 14,
   },
 
   errorCard: {
-    backgroundColor: '#FEE2E2',
+    backgroundColor: darkMode ? theme.dangerBackground : '#FEE2E2',
     marginHorizontal: 18,
     marginTop: 18,
     padding: 16,
@@ -1694,19 +1705,19 @@ const styles = StyleSheet.create({
   },
 
   errorText: {
-    color: '#B91C1C',
+    color: darkMode ? theme.danger : '#B91C1C',
     fontSize: 13,
     lineHeight: 20,
   },
 
   retryText: {
-    color: '#B91C1C',
+    color: darkMode ? theme.danger : '#B91C1C',
     fontWeight: '700',
     marginTop: 12,
   },
 
   noticeCard: {
-    backgroundColor: '#FEF3C7',
+    backgroundColor: darkMode ? theme.warningBackground : '#FEF3C7',
     borderRadius: 14,
     padding: 14,
     margin: 10,
@@ -1717,7 +1728,7 @@ const styles = StyleSheet.create({
 
   noticeText: {
     flex: 1,
-    color: '#92400E',
+    color: darkMode ? theme.warning : '#92400E',
     fontSize: 13,
     lineHeight: 20,
   },
@@ -1730,7 +1741,7 @@ const styles = StyleSheet.create({
   emptyTitle: {
     fontSize: 16,
     fontWeight: '700',
-    color: '#047857',
+    color: darkMode ? theme.success : '#047857',
     marginTop: 12,
   },
 

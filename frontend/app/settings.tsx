@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
     ActivityIndicator,
-    Alert,
     KeyboardAvoidingView,
     Linking,
     Modal,
@@ -35,6 +34,9 @@ function errorMessage(error: unknown) {
     if (isAxiosError(error) && typeof error.response?.data?.detail === 'string') return error.response.data.detail;
     return 'Please check your connection and try again.';
 }
+
+type DialogAction = { text: string; style?: 'cancel' | 'destructive' | 'default'; onPress?: () => void | Promise<void> };
+type SettingsDialog = { title: string; message: string; actions: DialogAction[] };
 
 type ModalType = 'password' | 'language' | 'socials' | null;
 function SettingsCard({
@@ -120,6 +122,21 @@ export default function SettingsScreen() {
         youtube_id: '',
         youtube_link: '',
     });
+    const [dialog, setDialog] = useState<SettingsDialog | null>(null);
+    const dialogActionLock = useRef(false);
+    const showDialog = (title: string, message: string, actions: DialogAction[] = [{ text: 'OK' }]) => {
+        dialogActionLock.current = false;
+        setDialog({ title, message, actions });
+    };
+    const dismissDialog = () => {
+        dialogActionLock.current = true;
+        setDialog(null);
+    };
+    const selectDialogAction = (action: DialogAction) => {
+        if (dialogActionLock.current) return;
+        dismissDialog();
+        void action.onPress?.();
+    };
     const [modalType, setModalType] = useState<ModalType>(null);
     const [savingPassword, setSavingPassword] = useState(false);
     const [oldPassword, setOldPassword] = useState('');
@@ -128,6 +145,7 @@ export default function SettingsScreen() {
     const [loadingSettings, setLoadingSettings] = useState(true);
     const [savingNotificationPreference, setSavingNotificationPreference] = useState(false);
     const [preferencesReady, setPreferencesReady] = useState(false);
+    const [preferencesError, setPreferencesError] = useState('Preferences unavailable. Tap to reload.');
     const [loadAttempt, setLoadAttempt] = useState(0);
     const preferenceBusy = useRef(false);
     const passwordBusy = useRef(false);
@@ -138,6 +156,7 @@ export default function SettingsScreen() {
         const controller = new AbortController();
         setLoadingSettings(true);
         setPreferencesReady(false);
+        setPreferencesError('Preferences unavailable. Tap to reload.');
         setSocials({ instagram_id: '', instagram_link: '', whatsapp_number: '', whatsapp_link: '', youtube_id: '', youtube_link: '' });
         async function load() {
             try {
@@ -154,11 +173,16 @@ export default function SettingsScreen() {
                 }
                 if (prefs.status === 'fulfilled') {
                     const data = prefs.value.data;
-                    if (typeof data.notifications_enabled === 'boolean' && typeof data.privacy_mode === 'boolean') {
+                    if (typeof data?.notifications_enabled === 'boolean' && typeof data.privacy_mode === 'boolean') {
                         setNotifications(data.notifications_enabled);
                         setPrivacyMode(data.privacy_mode);
                         setPreferencesReady(true);
+                    } else {
+                        setPreferencesError('Invalid preferences response. Tap to reload.');
                     }
+                } else {
+                    const status = isAxiosError(prefs.reason) ? prefs.reason.response?.status : undefined;
+                    setPreferencesError(status ? `Unable to load preferences (HTTP ${status}). Tap to reload.` : 'Unable to connect to preferences service. Tap to reload.');
                 }
                 if (about.status === 'fulfilled') {
                     const d = about.value.data;
@@ -176,11 +200,12 @@ export default function SettingsScreen() {
         setSavingNotificationPreference(true);
         try {
             const { data } = await api.put('/settings/preferences', values);
+            if (typeof data?.notifications_enabled !== 'boolean' || typeof data?.privacy_mode !== 'boolean') throw new Error('Invalid preferences response');
             setNotifications(data.notifications_enabled);
             setPrivacyMode(data.privacy_mode);
         } catch (error) {
             setPreferencesReady(false);
-            Alert.alert('Unable to confirm settings', errorMessage(error) + ' Reload preferences before trying again.');
+            showDialog('Unable to confirm settings', errorMessage(error) + ' Reload preferences before trying again.');
         } finally { preferenceBusy.current = false; setSavingNotificationPreference(false); }
     };
     const updateNotificationPreference = (value: boolean) => updatePreferences({ notifications_enabled: value });
@@ -191,11 +216,11 @@ export default function SettingsScreen() {
         setOldPassword(''); setNewPassword(''); setConfirmPassword(''); setModalType(null);
     };
     const openSocial = async (url: string) => {
-        if (!/^https:\/\/[^\s/]+/i.test(url)) { Alert.alert('Invalid link', 'A valid HTTPS link is required.'); return; }
-        try { await Linking.openURL(url); } catch { Alert.alert('Unable to open link', 'Please try again.'); }
+        if (!/^https:\/\/[^\s/]+/i.test(url)) { showDialog('Invalid link', 'A valid HTTPS link is required.'); return; }
+        try { await Linking.openURL(url); } catch { showDialog('Unable to open link', 'Please try again.'); }
     };
     const handleLogout = async () => {
-        Alert.alert(
+        showDialog(
             'Logout',
             'Are you sure you want to logout?',
             [
@@ -210,7 +235,7 @@ export default function SettingsScreen() {
                         if (logoutBusy.current) return;
                         logoutBusy.current = true; setLoggingOut(true);
                         try { await logout(); router.replace('/login'); }
-                        catch { Alert.alert('Logout failed', 'Please try again.'); }
+                        catch { showDialog('Logout failed', 'Please try again.'); }
                         finally { logoutBusy.current = false; setLoggingOut(false); }
                     },
                 },
@@ -225,7 +250,7 @@ export default function SettingsScreen() {
         try {
             const supported = await Linking.canOpenURL(url);
             if (!supported) {
-                Alert.alert(
+                showDialog(
                     type === 'email' ? 'Email unavailable' : 'Calling unavailable',
                     type === 'email'
                         ? 'No email application is available on this device.'
@@ -235,11 +260,11 @@ export default function SettingsScreen() {
             }
             await Linking.openURL(url);
         } catch {
-            Alert.alert('Unable to open', 'Please try again on your device.');
+            showDialog('Unable to open', 'Please try again on your device.');
         }
     };
     const handleContact = () => {
-        Alert.alert(
+        showDialog(
             'Contact Us',
             'Vajihi Scout Mumbra\n\nEmail: vajihiscoutmumbra@gmail.com\nPhone: +91 9930585875',
             [
@@ -260,29 +285,29 @@ export default function SettingsScreen() {
     };
     const handleChangePassword = async () => {
         if (passwordBusy.current) return;
-        if (!oldPassword) { Alert.alert('Required', 'Enter your current password.'); return; }
-        if (!PASSWORD_POLICY.test(newPassword)) { Alert.alert('Invalid password', 'Use at least 8 characters, uppercase, lowercase, a number and one of @$!%*?&.'); return; }
-        if (newPassword !== confirmPassword) { Alert.alert('Password mismatch', 'Passwords do not match.'); return; }
-        if (oldPassword === newPassword) { Alert.alert('Invalid password', 'Choose a different password.'); return; }
+        if (!oldPassword) { showDialog('Required', 'Enter your current password.'); return; }
+        if (!PASSWORD_POLICY.test(newPassword)) { showDialog('Invalid password', 'Use at least 8 characters, uppercase, lowercase, a number and one of @$!%*?&.'); return; }
+        if (newPassword !== confirmPassword) { showDialog('Password mismatch', 'Passwords do not match.'); return; }
+        if (oldPassword === newPassword) { showDialog('Invalid password', 'Choose a different password.'); return; }
         passwordBusy.current = true; setSavingPassword(true);
         try {
             await api.post('/auth/change-password', { old_password: oldPassword, new_password: newPassword });
             setOldPassword(''); setNewPassword(''); setConfirmPassword(''); setModalType(null);
-            Alert.alert('Password Updated', 'Your password has been changed successfully.');
-        } catch (error) { Alert.alert('Unable to change password', errorMessage(error)); }
+            showDialog('Password Updated', 'Your password has been changed successfully.');
+        } catch (error) { showDialog('Unable to change password', errorMessage(error)); }
         finally { passwordBusy.current = false; setSavingPassword(false); }
     };
     const selectLanguage = async (value: string) => {
         try { await AsyncStorage.setItem(STORAGE_KEYS.language, value); setLanguage(value); }
-        catch { Alert.alert('Unable to save language', 'Please try again.'); }
+        catch { showDialog('Unable to save language', 'Please try again.'); }
     };
     const selectCountry = async (value: string) => {
         try { await AsyncStorage.setItem(STORAGE_KEYS.country, value); setCountry(value); }
-        catch { Alert.alert('Unable to save country', 'Please try again.'); }
+        catch { showDialog('Unable to save country', 'Please try again.'); }
     };
     const resetSettings = () => {
         if (preferenceBusy.current || !preferencesReady) return;
-        Alert.alert('Reset Settings', 'Restore appearance, notification, privacy and language preferences?', [
+        showDialog('Reset Settings', 'Restore appearance, notification, privacy and language preferences?', [
             { text: 'Cancel', style: 'cancel' },
             {
                 text: 'Reset', style: 'destructive', onPress: async () => {
@@ -290,16 +315,48 @@ export default function SettingsScreen() {
                     preferenceBusy.current = true; setSavingNotificationPreference(true);
                     try {
                         const { data } = await api.put('/settings/preferences', { notifications_enabled: true, privacy_mode: true });
+                        if (typeof data?.notifications_enabled !== 'boolean' || typeof data?.privacy_mode !== 'boolean') throw new Error('Invalid preferences response');
                         setNotifications(data.notifications_enabled); setPrivacyMode(data.privacy_mode);
                         await AsyncStorage.multiSet([[STORAGE_KEYS.language, 'English'], [STORAGE_KEYS.country, 'India']]);
                         setLanguage('English'); setCountry('India'); await setDarkMode(false);
-                        Alert.alert('Settings Reset', 'Default preferences applied.');
-                    } catch (error) { setPreferencesReady(false); Alert.alert('Reset not fully confirmed', errorMessage(error)); }
+                        showDialog('Settings Reset', 'Default preferences applied.');
+                    } catch (error) { setPreferencesReady(false); showDialog('Reset not fully confirmed', errorMessage(error)); }
                     finally { preferenceBusy.current = false; setSavingNotificationPreference(false); }
                 }
             },
         ]);
     };
+    const dialogContent = dialog ? (
+        <View style={[styles.dialogOverlay, { backgroundColor: theme.overlay, paddingTop: insets.top + 16, paddingBottom: insets.bottom + 16 }]}>
+            <View accessibilityViewIsModal style={[styles.dialogCard, { backgroundColor: theme.card, borderColor: theme.border }]}>
+                <ScrollView bounces={false} keyboardShouldPersistTaps="handled" style={{ flexGrow: 0 }}>
+                    <Text accessibilityRole="header" style={[styles.modalTitle, { color: theme.title }]}>{dialog.title}</Text>
+                    <Text style={[styles.dialogMessage, { color: theme.subtitle }]}>{dialog.message}</Text>
+                </ScrollView>
+                <View style={styles.dialogActions}>
+                    {dialog.actions.map((action, index) => (
+                        <TouchableOpacity key={`${index}-${action.text}`} accessibilityRole="button"
+                            onPress={() => selectDialogAction(action)}
+                            style={[
+                                styles.dialogButton,
+                                {
+                                    backgroundColor:
+                                        action.style === 'destructive'
+                                            ? theme.dangerBackground
+                                            : theme.input,
+                                },
+                                dialog.title === 'Contact Us' && {
+                                    flexGrow: 0,
+                                    marginLeft: action.text === 'Close' ? 'auto' : 0,
+                                },
+                            ]}>
+                            <Text style={[styles.dialogButtonText, { color: action.style === 'destructive' ? theme.danger : action.style === 'cancel' ? theme.subtitle : theme.accent }]}>{action.text}</Text>
+                        </TouchableOpacity>
+                    ))}
+                </View>
+            </View>
+        </View>
+    ) : null;
     if (loadingSettings) {
         return (
             <View style={[styles.loadingContainer, { backgroundColor: theme.background }]}>
@@ -338,7 +395,7 @@ export default function SettingsScreen() {
                 contentContainerStyle={{ paddingBottom: insets.bottom + 24 }}
             >
                 <View style={styles.content}>
-                    {!preferencesReady && <TouchableOpacity onPress={() => setLoadAttempt(n => n + 1)} style={[styles.optionRow, { backgroundColor: theme.warningBackground, borderColor: theme.warning }]}><Text style={{ color: theme.warning, flex: 1 }}>Preferences unavailable. Tap to reload.</Text></TouchableOpacity>}
+                    {!preferencesReady && <TouchableOpacity onPress={() => setLoadAttempt(n => n + 1)} style={[styles.optionRow, { backgroundColor: theme.warningBackground, borderColor: theme.warning }]}><Text style={{ color: theme.warning, flex: 1 }}>{preferencesError}</Text></TouchableOpacity>}
                     <Text style={[styles.sectionTitle, { color: theme.section }]}>
                         Appearance
                     </Text>
@@ -384,9 +441,11 @@ export default function SettingsScreen() {
                         icon="shield-checkmark-outline"
                         title="Privacy Mode"
                         subtitle={
-                            privacyMode
-                                ? 'Privacy preference enabled'
-                                : 'Privacy mode is disabled'
+                            !preferencesReady
+                                ? 'Privacy preference not confirmed'
+                                : privacyMode
+                                    ? 'Privacy preference enabled'
+                                    : 'Privacy mode is disabled'
                         }
                         right={
                             <Switch
@@ -409,9 +468,11 @@ export default function SettingsScreen() {
                         icon="notifications-outline"
                         title="Notifications"
                         subtitle={
-                            notifications
-                                ? 'Notification preference enabled'
-                                : 'Notification preference disabled'
+                            !preferencesReady
+                                ? 'Notification preference not confirmed'
+                                : notifications
+                                    ? 'Notification preference enabled'
+                                    : 'Notification preference disabled'
                         }
                         right={
                             savingNotificationPreference ? (
@@ -501,7 +562,7 @@ export default function SettingsScreen() {
                             />
                         }
                         onPress={() =>
-                            Alert.alert(
+                            showDialog(
                                 'Vajihi Scout App',
                                 `Version ${version}\nPremium Band & Community Management App`
                             )
@@ -530,7 +591,7 @@ export default function SettingsScreen() {
                 visible={modalType === 'password'}
                 transparent
                 animationType="slide"
-                onRequestClose={closePassword}
+                onRequestClose={dialog ? dismissDialog : closePassword}
             >
                 <KeyboardAvoidingView
                     style={[styles.modalOverlay, { backgroundColor: theme.overlay }]}
@@ -650,12 +711,13 @@ export default function SettingsScreen() {
                         </ScrollView>
                     </View>
                 </KeyboardAvoidingView>
+                {dialogContent}
             </Modal>
             <Modal
                 visible={modalType === 'language'}
                 transparent
                 animationType="slide"
-                onRequestClose={() => setModalType(null)}
+                onRequestClose={dialog ? dismissDialog : () => setModalType(null)}
             >
                 <View style={[styles.modalOverlay, { backgroundColor: theme.overlay }]}>
                     <View
@@ -780,12 +842,13 @@ export default function SettingsScreen() {
                         </ScrollView>
                     </View>
                 </View>
+                {dialogContent}
             </Modal>
             <Modal
                 visible={modalType === 'socials'}
                 transparent
                 animationType="slide"
-                onRequestClose={() => setModalType(null)}
+                onRequestClose={dialog ? dismissDialog : () => setModalType(null)}
             >
                 <View style={[styles.modalOverlay, { backgroundColor: theme.overlay }]}>
                     <View
@@ -1036,11 +1099,30 @@ export default function SettingsScreen() {
                         </ScrollView>
                     </View>
                 </View>
+                {dialogContent}
+            </Modal>
+            <Modal visible={dialog !== null && modalType === null} transparent animationType="fade" onRequestClose={dismissDialog}>
+                {dialogContent}
             </Modal>
         </View>
     );
 }
 const styles = StyleSheet.create({
+    dialogOverlay: {
+        ...StyleSheet.absoluteFillObject,
+        justifyContent: 'center',
+        alignItems: 'center',
+        paddingHorizontal: 20,
+        zIndex: 100,
+    },
+    dialogCard: {
+        width: '100%', maxWidth: 440, maxHeight: '100%',
+        borderRadius: 24, borderWidth: 1, padding: 22,
+    },
+    dialogMessage: { fontSize: rf(14), lineHeight: rf(21), marginTop: 12, marginBottom: 20 },
+    dialogActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, justifyContent: 'flex-end' },
+    dialogButton: { flexGrow: 1, minHeight: 48, minWidth: 64, borderRadius: 12, paddingHorizontal: 10, paddingVertical: 10, alignItems: 'center', justifyContent: 'center' },
+    dialogButtonText: { fontSize: rf(14), fontWeight: '700', textAlign: 'center' },
     container: {
         flex: 1,
     },

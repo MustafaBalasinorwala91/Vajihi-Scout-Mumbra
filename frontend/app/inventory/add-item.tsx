@@ -1,4 +1,8 @@
-import React, { useState } from 'react';
+import { useTheme } from '../../contexts/ThemeContext';
+import { useIsFocused } from '@react-navigation/native';
+import { StatusBar } from 'expo-status-bar';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import React, { useRef, useState } from 'react';
 import {
     ActivityIndicator,
     Alert,
@@ -39,7 +43,13 @@ const CONDITION_OPTIONS = [
 ];
 
 export default function AddInventoryItemScreen() {
+    const { darkMode } = useTheme();
+    const styles = makeStyles(darkMode);
+
     const router = useRouter();
+    const isFocused = useIsFocused();
+    const insets = useSafeAreaInsets();
+    const mutationLock = useRef(false);
 
     const { user, hasPermission } = useAuth();
 
@@ -80,10 +90,10 @@ export default function AddInventoryItemScreen() {
     const canSave =
         name.trim().length > 0 &&
         totalQuantity.trim().length > 0 &&
-        Number.isInteger(
-            Number.parseInt(totalQuantity, 10)
+        Number.isSafeInteger(
+            (/^\d+$/.test(totalQuantity.trim()) ? Number(totalQuantity) : NaN)
         ) &&
-        Number.parseInt(totalQuantity, 10) > 0 &&
+        (/^\d+$/.test(totalQuantity.trim()) ? Number(totalQuantity) : NaN) > 0 &&
         !saving;
 
     const pickImages = async () => {
@@ -122,10 +132,13 @@ export default function AddInventoryItemScreen() {
                     return `data:${asset.mimeType || 'image/jpeg'};base64,${asset.base64}`;
                 }
 
-                return asset.uri;
+                return null;
             })
-            .filter(Boolean);
+            .filter((image): image is string => typeof image === "string");
 
+        if (picked.length !== result.assets.length) {
+            Alert.alert("Image unavailable", "Some images could not be read. Please select them again.");
+        }
         setImages((current) =>
             [...current, ...picked].slice(0, MAX_IMAGES)
         );
@@ -138,6 +151,7 @@ export default function AddInventoryItemScreen() {
     };
 
     const handleCreate = async () => {
+        if (mutationLock.current) return;
         if (!hasInventoryPermission) {
             Alert.alert(
                 'Permission Required',
@@ -150,10 +164,7 @@ export default function AddInventoryItemScreen() {
         const trimmedDescription =
             description.trim();
 
-        const quantity = Number.parseInt(
-            totalQuantity,
-            10
-        );
+        const quantity = (/^\d+$/.test(totalQuantity.trim()) ? Number(totalQuantity) : NaN);
 
         if (!trimmedName) {
             Alert.alert(
@@ -163,7 +174,7 @@ export default function AddInventoryItemScreen() {
             return;
         }
 
-        if (!Number.isInteger(quantity) || quantity <= 0) {
+        if (!Number.isSafeInteger(quantity) || quantity <= 0) {
             Alert.alert(
                 'Invalid Quantity',
                 'Please enter a quantity greater than 0.'
@@ -180,6 +191,7 @@ export default function AddInventoryItemScreen() {
         }
 
         try {
+            mutationLock.current = true;
             setSaving(true);
             setError('');
 
@@ -254,6 +266,7 @@ export default function AddInventoryItemScreen() {
                 'Failed to create inventory item.'
             );
         } finally {
+            mutationLock.current = false;
             setSaving(false);
         }
     };
@@ -262,7 +275,7 @@ export default function AddInventoryItemScreen() {
             <View
                 style={{
                     flex: 1,
-                    backgroundColor: '#F6F4FF',
+                    backgroundColor: (darkMode ? '#15151F' : '#F6F4FF'),
                     justifyContent: 'center',
                     alignItems: 'center',
                     paddingHorizontal: 30,
@@ -273,7 +286,7 @@ export default function AddInventoryItemScreen() {
                         width: 76,
                         height: 76,
                         borderRadius: 24,
-                        backgroundColor: '#EEE7FF',
+                        backgroundColor: (darkMode ? '#292440' : '#EEE7FF'),
                         justifyContent: 'center',
                         alignItems: 'center',
                     }}
@@ -281,14 +294,14 @@ export default function AddInventoryItemScreen() {
                     <Ionicons
                         name="lock-closed-outline"
                         size={40}
-                        color="#6C4DFF"
+                        color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                     />
                 </View>
 
                 <Text
                     style={{
                         marginTop: 16,
-                        color: '#16162E',
+                        color: (darkMode ? '#FFFFFF' : '#16162E'),
                         fontSize: 21,
                         fontWeight: '800',
                         textAlign: 'center',
@@ -300,7 +313,7 @@ export default function AddInventoryItemScreen() {
                 <Text
                     style={{
                         marginTop: 8,
-                        color: '#777',
+                        color: (darkMode ? '#B8B8C7' : '#777'),
                         fontSize: 13,
                         lineHeight: 19,
                         textAlign: 'center',
@@ -339,8 +352,9 @@ export default function AddInventoryItemScreen() {
             {/* Header */}
             <LinearGradient
                 colors={['#6C4DFF', '#8B6FFF']}
-                style={styles.header}
+                style={[styles.header, { paddingTop: insets.top + 20 }]}
             >
+                {isFocused && <StatusBar style="light" />}
                 <View style={styles.headerTop}>
                     <TouchableOpacity
                         style={styles.headerButton}
@@ -406,7 +420,7 @@ export default function AddInventoryItemScreen() {
                             <MaterialCommunityIcons
                                 name="package-variant-plus"
                                 size={30}
-                                color="#6C4DFF"
+                                color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                             />
                         </View>
 
@@ -445,7 +459,7 @@ export default function AddInventoryItemScreen() {
                                 <Ionicons
                                     name="information-circle-outline"
                                     size={21}
-                                    color="#6C4DFF"
+                                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                 />
                             </View>
 
@@ -486,7 +500,7 @@ export default function AddInventoryItemScreen() {
                                 <Ionicons
                                     name="cube-outline"
                                     size={20}
-                                    color="#6B7280"
+                                    color={(darkMode ? '#B8B8C7' : "#6B7280")}
                                 />
 
                                 <TextInput
@@ -495,7 +509,7 @@ export default function AddInventoryItemScreen() {
                                         setName
                                     }
                                     placeholder="e.g. Guitar, Drum, First Aid Kit"
-                                    placeholderTextColor="#9CA3AF"
+                                    placeholderTextColor={(darkMode ? '#A5A5B8' : "#9CA3AF")}
                                     style={styles.input}
                                     editable={!saving}
                                     maxLength={100}
@@ -539,8 +553,8 @@ export default function AddInventoryItemScreen() {
                                         color={
                                             category ===
                                                 'instrument'
-                                                ? '#6C4DFF'
-                                                : '#6B7280'
+                                                ? (darkMode ? '#B5A8FF' : '#6C4DFF')
+                                                : (darkMode ? '#B8B8C7' : '#6B7280')
                                         }
                                     />
 
@@ -560,7 +574,7 @@ export default function AddInventoryItemScreen() {
                                             <Ionicons
                                                 name="checkmark-circle"
                                                 size={20}
-                                                color="#6C4DFF"
+                                                color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                             />
                                         )}
                                 </TouchableOpacity>
@@ -586,8 +600,8 @@ export default function AddInventoryItemScreen() {
                                         color={
                                             category ===
                                                 'other'
-                                                ? '#6C4DFF'
-                                                : '#6B7280'
+                                                ? (darkMode ? '#B5A8FF' : '#6C4DFF')
+                                                : (darkMode ? '#B8B8C7' : '#6B7280')
                                         }
                                     />
 
@@ -607,7 +621,7 @@ export default function AddInventoryItemScreen() {
                                             <Ionicons
                                                 name="checkmark-circle"
                                                 size={20}
-                                                color="#6C4DFF"
+                                                color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                             />
                                         )}
                                 </TouchableOpacity>
@@ -630,7 +644,7 @@ export default function AddInventoryItemScreen() {
                                     setDescription
                                 }
                                 placeholder="Add a description..."
-                                placeholderTextColor="#9CA3AF"
+                                placeholderTextColor={(darkMode ? '#A5A5B8' : "#9CA3AF")}
                                 style={styles.textArea}
                                 multiline
                                 numberOfLines={5}
@@ -656,7 +670,7 @@ export default function AddInventoryItemScreen() {
                                 <Ionicons
                                     name="images-outline"
                                     size={21}
-                                    color="#6C4DFF"
+                                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                 />
                             </View>
 
@@ -719,7 +733,7 @@ export default function AddInventoryItemScreen() {
                                     <Ionicons
                                         name="camera-outline"
                                         size={28}
-                                        color="#6C4DFF"
+                                        color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                     />
 
                                     <Text style={styles.addImageText}>
@@ -745,7 +759,7 @@ export default function AddInventoryItemScreen() {
                                 <MaterialCommunityIcons
                                     name="warehouse"
                                     size={21}
-                                    color="#6C4DFF"
+                                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                 />
                             </View>
 
@@ -785,7 +799,7 @@ export default function AddInventoryItemScreen() {
                                 <MaterialCommunityIcons
                                     name="numeric"
                                     size={20}
-                                    color="#6B7280"
+                                    color={(darkMode ? '#B8B8C7' : "#6B7280")}
                                 />
 
                                 <TextInput
@@ -803,7 +817,7 @@ export default function AddInventoryItemScreen() {
                                         );
                                     }}
                                     placeholder="Enter quantity"
-                                    placeholderTextColor="#9CA3AF"
+                                    placeholderTextColor={(darkMode ? '#A5A5B8' : "#9CA3AF")}
                                     style={styles.input}
                                     keyboardType="number-pad"
                                     editable={!saving}
@@ -837,7 +851,7 @@ export default function AddInventoryItemScreen() {
                                 <MaterialCommunityIcons
                                     name="clipboard-check-outline"
                                     size={21}
-                                    color="#6C4DFF"
+                                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                 />
                             </View>
 
@@ -917,7 +931,7 @@ export default function AddInventoryItemScreen() {
                                                     size={
                                                         18
                                                     }
-                                                    color="#6C4DFF"
+                                                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                                 />
                                             )}
                                         </TouchableOpacity>
@@ -942,7 +956,7 @@ export default function AddInventoryItemScreen() {
                                 <Ionicons
                                     name="power-outline"
                                     size={21}
-                                    color="#6C4DFF"
+                                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                 />
                             </View>
 
@@ -1004,7 +1018,7 @@ export default function AddInventoryItemScreen() {
                                 color={
                                     active
                                         ? '#15803D'
-                                        : '#6B7280'
+                                        : (darkMode ? '#B8B8C7' : '#6B7280')
                                 }
                             />
 
@@ -1032,7 +1046,7 @@ export default function AddInventoryItemScreen() {
                             <Ionicons
                                 name="alert-circle-outline"
                                 size={21}
-                                color="#DC2626"
+                                color={(darkMode ? '#FDA4AF' : "#DC2626")}
                             />
 
                             <Text
@@ -1131,10 +1145,10 @@ export default function AddInventoryItemScreen() {
     );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (darkMode: boolean) => StyleSheet.create({
     container: {
         flex: 1,
-        backgroundColor: '#F7F7FB',
+        backgroundColor: (darkMode ? '#101018' : '#F7F7FB'),
     },
 
     keyboardContainer: {
@@ -1192,17 +1206,17 @@ const styles = StyleSheet.create({
     },
 
     introCard: {
-        backgroundColor: '#FFFFFF',
+        backgroundColor: (darkMode ? '#1B1B27' : '#FFFFFF'),
         borderRadius: 18,
         padding: 17,
         flexDirection: 'row',
         alignItems: 'center',
         marginBottom: 16,
         borderWidth: 1,
-        borderColor: '#E8E5F5',
-        elevation: 2,
+        borderColor: (darkMode ? '#3A3A4A' : '#E8E5F5'),
+        elevation: darkMode ? 0 : 2,
         shadowColor: '#000000',
-        shadowOpacity: 0.04,
+        shadowOpacity: darkMode ? 0 : 0.04,
         shadowRadius: 8,
         shadowOffset: {
             width: 0,
@@ -1214,7 +1228,7 @@ const styles = StyleSheet.create({
         width: 58,
         height: 58,
         borderRadius: 16,
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         alignItems: 'center',
         justifyContent: 'center',
     },
@@ -1227,26 +1241,26 @@ const styles = StyleSheet.create({
     pageTitle: {
         fontSize: 20,
         fontWeight: '800',
-        color: '#202020',
+        color: (darkMode ? '#FFFFFF' : '#202020'),
     },
 
     pageSubtitle: {
         fontSize: 12,
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         lineHeight: 18,
         marginTop: 3,
     },
 
     sectionCard: {
-        backgroundColor: '#FFFFFF',
+        backgroundColor: (darkMode ? '#1B1B27' : '#FFFFFF'),
         borderRadius: 18,
         padding: 18,
         marginBottom: 16,
         borderWidth: 1,
-        borderColor: '#E5E7EB',
-        elevation: 2,
+        borderColor: (darkMode ? '#3A3A4A' : '#E5E7EB'),
+        elevation: darkMode ? 0 : 2,
         shadowColor: '#000000',
-        shadowOpacity: 0.04,
+        shadowOpacity: darkMode ? 0 : 0.04,
         shadowRadius: 8,
         shadowOffset: {
             width: 0,
@@ -1266,19 +1280,19 @@ const styles = StyleSheet.create({
         borderRadius: 12,
         alignItems: 'center',
         justifyContent: 'center',
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         marginRight: 11,
     },
 
     sectionTitle: {
         fontSize: 16,
         fontWeight: '800',
-        color: '#202020',
+        color: (darkMode ? '#FFFFFF' : '#202020'),
     },
 
     sectionSubtitle: {
         fontSize: 12,
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         marginTop: 2,
     },
 
@@ -1289,7 +1303,7 @@ const styles = StyleSheet.create({
     label: {
         fontSize: 13,
         fontWeight: '700',
-        color: '#374151',
+        color: (darkMode ? '#FFFFFF' : '#374151'),
         marginBottom: 8,
     },
 
@@ -1299,9 +1313,9 @@ const styles = StyleSheet.create({
         alignItems: 'center',
         paddingHorizontal: 14,
         borderWidth: 1,
-        borderColor: '#D1D5DB',
+        borderColor: (darkMode ? '#3A3A4A' : '#D1D5DB'),
         borderRadius: 12,
-        backgroundColor: '#FFFFFF',
+        backgroundColor: (darkMode ? '#1B1B27' : '#FFFFFF'),
     },
 
     input: {
@@ -1309,27 +1323,27 @@ const styles = StyleSheet.create({
         minHeight: 48,
         marginLeft: 9,
         fontSize: 15,
-        color: '#111827',
+        color: (darkMode ? '#FFFFFF' : '#111827'),
         paddingVertical: 0,
     },
 
     textArea: {
         minHeight: 120,
         borderWidth: 1,
-        borderColor: '#D1D5DB',
+        borderColor: (darkMode ? '#3A3A4A' : '#D1D5DB'),
         borderRadius: 12,
-        backgroundColor: '#FFFFFF',
+        backgroundColor: (darkMode ? '#1B1B27' : '#FFFFFF'),
         paddingHorizontal: 14,
         paddingTop: 13,
         paddingBottom: 13,
         fontSize: 15,
-        color: '#111827',
+        color: (darkMode ? '#FFFFFF' : '#111827'),
     },
 
     characterCount: {
         textAlign: 'right',
         fontSize: 11,
-        color: '#9CA3AF',
+        color: (darkMode ? '#B8B8C7' : '#9CA3AF'),
         marginTop: 5,
     },
 
@@ -1344,8 +1358,8 @@ const styles = StyleSheet.create({
         paddingHorizontal: 12,
         borderRadius: 12,
         borderWidth: 1,
-        borderColor: '#E5E7EB',
-        backgroundColor: '#F9FAFB',
+        borderColor: (darkMode ? '#3A3A4A' : '#E5E7EB'),
+        backgroundColor: (darkMode ? '#15151F' : '#F9FAFB'),
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
@@ -1353,24 +1367,24 @@ const styles = StyleSheet.create({
 
     categoryOptionActive: {
         borderColor: '#BDB0FF',
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
     },
 
     categoryOptionText: {
         flex: 1,
         fontSize: 13,
         fontWeight: '700',
-        color: '#6B7280',
+        color: (darkMode ? '#B8B8C7' : '#6B7280'),
     },
 
     categoryOptionTextActive: {
-        color: '#5840D9',
+        color: (darkMode ? '#B5A8FF' : '#5840D9'),
     },
 
     helperText: {
         marginTop: 7,
         fontSize: 12,
-        color: '#6B7280',
+        color: (darkMode ? '#B8B8C7' : '#6B7280'),
         lineHeight: 18,
     },
 
@@ -1387,7 +1401,7 @@ const styles = StyleSheet.create({
         borderRadius: 14,
         overflow: 'hidden',
         position: 'relative',
-        backgroundColor: '#F3F0FF',
+        backgroundColor: (darkMode ? '#292440' : '#F3F0FF'),
     },
 
     itemImage: {
@@ -1415,14 +1429,14 @@ const styles = StyleSheet.create({
         borderWidth: 1.5,
         borderStyle: 'dashed',
         borderColor: '#BDB0FF',
-        backgroundColor: '#F8F6FF',
+        backgroundColor: (darkMode ? '#15151F' : '#F8F6FF'),
         alignItems: 'center',
         justifyContent: 'center',
     },
 
     addImageText: {
         marginTop: 6,
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 11,
         fontWeight: '800',
     },
@@ -1440,8 +1454,8 @@ const styles = StyleSheet.create({
         paddingHorizontal: 13,
         borderRadius: 11,
         borderWidth: 1,
-        borderColor: '#E5E7EB',
-        backgroundColor: '#F9FAFB',
+        borderColor: (darkMode ? '#3A3A4A' : '#E5E7EB'),
+        backgroundColor: (darkMode ? '#15151F' : '#F9FAFB'),
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'center',
@@ -1449,18 +1463,18 @@ const styles = StyleSheet.create({
     },
 
     conditionOptionActive: {
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         borderColor: '#BDB0FF',
     },
 
     conditionText: {
         fontSize: 13,
         fontWeight: '700',
-        color: '#6B7280',
+        color: (darkMode ? '#B8B8C7' : '#6B7280'),
     },
 
     conditionTextActive: {
-        color: '#5840D9',
+        color: (darkMode ? '#B5A8FF' : '#5840D9'),
     },
 
     statusText: {
@@ -1475,11 +1489,11 @@ const styles = StyleSheet.create({
     },
 
     activeBanner: {
-        backgroundColor: '#F0FDF4',
+        backgroundColor: (darkMode ? '#16382B' : '#F0FDF4'),
     },
 
     inactiveBanner: {
-        backgroundColor: '#F3F4F6',
+        backgroundColor: (darkMode ? '#15151F' : '#F3F4F6'),
     },
 
     statusBannerText: {
@@ -1491,11 +1505,11 @@ const styles = StyleSheet.create({
     },
 
     activeBannerText: {
-        color: '#166534',
+        color: (darkMode ? '#86EFAC' : '#166534'),
     },
 
     inactiveBannerText: {
-        color: '#4B5563',
+        color: (darkMode ? '#B8B8C7' : '#4B5563'),
     },
 
     errorBanner: {
@@ -1503,9 +1517,9 @@ const styles = StyleSheet.create({
         alignItems: 'flex-start',
         padding: 13,
         borderRadius: 12,
-        backgroundColor: '#FEF2F2',
+        backgroundColor: (darkMode ? '#3B2028' : '#FEF2F2'),
         borderWidth: 1,
-        borderColor: '#FECACA',
+        borderColor: (darkMode ? '#3A3A4A' : '#FECACA'),
         marginBottom: 16,
     },
 
@@ -1514,7 +1528,7 @@ const styles = StyleSheet.create({
         marginLeft: 8,
         fontSize: 13,
         lineHeight: 19,
-        color: '#991B1B',
+        color: (darkMode ? '#FDA4AF' : '#991B1B'),
         fontWeight: '600',
     },
 
@@ -1548,15 +1562,15 @@ const styles = StyleSheet.create({
         justifyContent: 'center',
         marginTop: 10,
         borderRadius: 13,
-        backgroundColor: '#FFFFFF',
+        backgroundColor: (darkMode ? '#1B1B27' : '#FFFFFF'),
         borderWidth: 1,
-        borderColor: '#D1D5DB',
+        borderColor: (darkMode ? '#3A3A4A' : '#D1D5DB'),
     },
 
     cancelButtonText: {
         fontSize: 14,
         fontWeight: '700',
-        color: '#4B5563',
+        color: (darkMode ? '#B8B8C7' : '#4B5563'),
     },
 
     bottomSpace: {

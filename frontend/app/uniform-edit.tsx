@@ -1,4 +1,8 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useTheme } from '../contexts/ThemeContext';
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useIsFocused } from "@react-navigation/native";
+import { StatusBar } from "expo-status-bar";
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
     ActivityIndicator,
     Alert,
@@ -45,7 +49,7 @@ type UniformCatalog = {
     description?: string;
     guide?: string;
     images?: string[];
-    components?: Array<{
+    components?: {
         component_id: string;
         name?: string;
         description?: string;
@@ -55,7 +59,7 @@ type UniformCatalog = {
         required?: boolean;
         mandatory?: boolean;
         display_order?: number;
-    }>;
+    }[];
     price?: number;
     currency?: string;
     is_mandatory?: boolean;
@@ -84,7 +88,12 @@ function errorMessage(data: any, fallback: string) {
 }
 
 export default function UniformEditScreen() {
+    const { darkMode } = useTheme();
+    const styles = makeStyles(darkMode);
+
     const router = useRouter();
+    const insets = useSafeAreaInsets();
+    const focused = useIsFocused();
     const params = useLocalSearchParams<{ catalog_id?: string | string[] }>();
     const { user, hasPermission } = useAuth();
 
@@ -99,6 +108,7 @@ export default function UniformEditScreen() {
 
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
+    const saveLock = useRef(false);
     const [error, setError] = useState('');
 
     const [name, setName] = useState('');
@@ -210,6 +220,10 @@ export default function UniformEditScreen() {
         });
 
         if (result.canceled) return;
+        if (result.assets.some(asset => !asset.base64)) {
+            Alert.alert("Image unavailable", "Please select an image that can be read.");
+            return;
+        }
 
         const picked = result.assets
             .map((asset) =>
@@ -239,6 +253,10 @@ export default function UniformEditScreen() {
         if (result.canceled || !result.assets[0]) return;
 
         const asset = result.assets[0];
+        if (!asset.base64) {
+            Alert.alert("Image unavailable", "Please select an image that can be read.");
+            return;
+        }
         const image = asset.base64
             ? `data:${asset.mimeType || 'image/jpeg'};base64,${asset.base64}`
             : asset.uri;
@@ -291,6 +309,7 @@ export default function UniformEditScreen() {
     };
 
     const handleSave = async () => {
+        if (saveLock.current) return;
         if (!hasUniformPermission) {
             Alert.alert('Permission Required', 'You need Uniforms permission to edit this uniform.');
             return;
@@ -330,25 +349,26 @@ export default function UniformEditScreen() {
             Alert.alert('Invalid Price', 'Please enter a valid price.');
             return;
         }
-        if (!Number.isInteger(parsedOrder) || parsedOrder < 0) {
+        if (!Number.isSafeInteger(parsedOrder) || parsedOrder < 0) {
             Alert.alert('Invalid Display Order', 'Display order must be a whole number.');
             return;
         }
 
         try {
+            saveLock.current = true;
             setSaving(true);
             setError('');
 
             const payload: any = {
                 name: trimmedName,
                 category: trimmedCategory,
-                description: description.trim() || null,
-                guide: guide.trim() || null,
+                description: description.trim(),
+                guide: guide.trim(),
                 images,
                 components: validComponents,
                 is_mandatory: mandatory,
                 display_order: parsedOrder,
-                active,
+                ...(isAdmin ? { active } : {}),
             };
 
             // The backend protects price/currency for non-admin users.
@@ -376,6 +396,7 @@ export default function UniformEditScreen() {
             setError(err?.message || 'Unable to update uniform.');
             Alert.alert('Unable to Update', err?.message || 'Failed to update uniform catalogue.');
         } finally {
+            saveLock.current = false;
             setSaving(false);
         }
     };
@@ -383,7 +404,8 @@ export default function UniformEditScreen() {
     if (!hasUniformPermission) {
         return (
             <View style={styles.centerContainer}>
-                <Ionicons name="lock-closed-outline" size={48} color="#6C4DFF" />
+                {focused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
+                <Ionicons name="lock-closed-outline" size={48} color={(darkMode ? '#B5A8FF' : "#6C4DFF")} />
                 <Text style={styles.errorTitle}>Permission Required</Text>
                 <Text style={styles.errorMessage}>You need Uniforms permission to edit this uniform.</Text>
                 <TouchableOpacity style={styles.backButton} onPress={() => router.back()}>
@@ -396,7 +418,8 @@ export default function UniformEditScreen() {
     if (loading) {
         return (
             <View style={styles.centerContainer}>
-                <ActivityIndicator size="large" color="#6C4DFF" />
+                {focused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
+                <ActivityIndicator size="large" color={(darkMode ? '#B5A8FF' : "#6C4DFF")} />
                 <Text style={styles.loadingText}>Loading uniform...</Text>
             </View>
         );
@@ -405,7 +428,8 @@ export default function UniformEditScreen() {
     if (error && !name) {
         return (
             <View style={styles.centerContainer}>
-                <Ionicons name="alert-circle-outline" size={50} color="#D64545" />
+                {focused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
+                <Ionicons name="alert-circle-outline" size={50} color={(darkMode ? '#FDA4AF' : "#D64545")} />
                 <Text style={styles.errorTitle}>Unable to Load Uniform</Text>
                 <Text style={styles.errorMessage}>{error}</Text>
                 <TouchableOpacity style={styles.backButton} onPress={() => router.back()}>
@@ -421,8 +445,9 @@ export default function UniformEditScreen() {
                 colors={['#2B145A', '#6C4DFF']}
                 start={{ x: 0, y: 0 }}
                 end={{ x: 1, y: 1 }}
-                style={styles.header}
+                style={[styles.header, { paddingTop: insets.top + 16 }]}
             >
+                {focused && <StatusBar style="light" />}
                 <View style={styles.headerTop}>
                     <TouchableOpacity style={styles.headerButton} disabled={saving} onPress={() => router.back()}>
                         <Ionicons name="arrow-back" size={23} color="#fff" />
@@ -447,7 +472,7 @@ export default function UniformEditScreen() {
                 >
                     <View style={styles.introCard}>
                         <View style={styles.introIcon}>
-                            <Ionicons name="create-outline" size={30} color="#6C4DFF" />
+                            <Ionicons name="create-outline" size={30} color={(darkMode ? '#B5A8FF' : "#6C4DFF")} />
                         </View>
                         <View style={styles.introText}>
                             <Text style={styles.pageTitle}>Update Uniform Package</Text>
@@ -489,7 +514,7 @@ export default function UniformEditScreen() {
                             ))}
                             {images.length < MAX_IMAGES && (
                                 <TouchableOpacity style={styles.addImageBox} onPress={pickImages}>
-                                    <Ionicons name="camera-outline" size={27} color="#6C4DFF" />
+                                    <Ionicons name="camera-outline" size={27} color={(darkMode ? '#B5A8FF' : "#6C4DFF")} />
                                     <Text style={styles.addImageText}>Add Image</Text>
                                 </TouchableOpacity>
                             )}
@@ -512,7 +537,7 @@ export default function UniformEditScreen() {
                                     <View style={styles.componentNumber}><Text style={styles.componentNumberText}>{index + 1}</Text></View>
                                     <Text style={styles.componentTitle}>Component {index + 1}</Text>
                                     <TouchableOpacity onPress={() => removeComponent(index)} style={styles.deleteComponent}>
-                                        <Ionicons name="trash-outline" size={20} color="#FF4D4F" />
+                                        <Ionicons name="trash-outline" size={20} color={(darkMode ? '#FDA4AF' : "#FF4D4F")} />
                                     </TouchableOpacity>
                                 </View>
 
@@ -539,7 +564,7 @@ export default function UniformEditScreen() {
                                         </View>
                                     ) : null}
                                     <TouchableOpacity style={styles.componentImageButton} onPress={() => pickComponentImage(index)}>
-                                        <Ionicons name="image-outline" size={21} color="#6C4DFF" />
+                                        <Ionicons name="image-outline" size={21} color={(darkMode ? '#B5A8FF' : "#6C4DFF")} />
                                         <Text style={styles.componentImageButtonText}>{component.image ? 'Change Image' : 'Add Image'}</Text>
                                     </TouchableOpacity>
                                 </View>
@@ -599,7 +624,7 @@ export default function UniformEditScreen() {
 
                     {error ? (
                         <View style={styles.errorBanner}>
-                            <Ionicons name="alert-circle-outline" size={20} color="#DC2626" />
+                            <Ionicons name="alert-circle-outline" size={20} color={(darkMode ? '#FDA4AF' : "#DC2626")} />
                             <Text style={styles.errorBannerText}>{error}</Text>
                         </View>
                     ) : null}
@@ -629,9 +654,11 @@ export default function UniformEditScreen() {
 }
 
 function SectionTitle({ icon, title }: { icon: keyof typeof Ionicons.glyphMap; title: string }) {
+    const { darkMode } = useTheme();
+    const styles = makeStyles(darkMode);
     return (
         <View style={styles.sectionHeader}>
-            <View style={styles.sectionIcon}><Ionicons name={icon} size={21} color="#6C4DFF" /></View>
+            <View style={styles.sectionIcon}><Ionicons name={icon} size={21} color={darkMode ? '#B5A8FF' : "#6C4DFF"} /></View>
             <Text style={styles.sectionTitle}>{title}</Text>
         </View>
     );
@@ -654,6 +681,8 @@ function Field({
     keyboardType?: 'default' | 'number-pad' | 'decimal-pad';
     autoCapitalize?: 'none' | 'sentences' | 'words' | 'characters';
 }) {
+    const { darkMode } = useTheme();
+    const styles = makeStyles(darkMode);
     return (
         <View style={styles.field}>
             <Text style={styles.fieldLabel}>{label}</Text>
@@ -661,7 +690,7 @@ function Field({
                 value={value}
                 onChangeText={onChangeText}
                 placeholder={placeholder}
-                placeholderTextColor="#999"
+                placeholderTextColor={darkMode ? '#A5A5B8' : "#999"}
                 multiline={multiline}
                 keyboardType={keyboardType || 'default'}
                 autoCapitalize={autoCapitalize}
@@ -671,8 +700,8 @@ function Field({
     );
 }
 
-const styles = StyleSheet.create({
-    container: { flex: 1, backgroundColor: '#F6F4FF' },
+const makeStyles = (darkMode: boolean) => StyleSheet.create({
+    container: { flex: 1, backgroundColor: (darkMode ? '#101018' : '#F6F4FF') },
     header: { paddingTop: 62, paddingHorizontal: 18, paddingBottom: 23, borderBottomLeftRadius: 30, borderBottomRightRadius: 30 },
     headerTop: { flexDirection: 'row', alignItems: 'center' },
     headerButton: { width: 42, height: 42, justifyContent: 'center', alignItems: 'center', marginRight: 7 },
@@ -682,64 +711,64 @@ const styles = StyleSheet.create({
     keyboardContainer: { flex: 1 },
     scrollView: { flex: 1 },
     content: { width: '100%', maxWidth: 900, alignSelf: 'center', padding: 16, paddingTop: 18 },
-    introCard: { backgroundColor: '#fff', borderRadius: 18, padding: 17, flexDirection: 'row', alignItems: 'center', marginBottom: 16, borderWidth: 1, borderColor: '#E8E5F5', elevation: 2 },
-    introIcon: { width: 58, height: 58, borderRadius: 16, backgroundColor: '#F0EDFF', alignItems: 'center', justifyContent: 'center' },
+    introCard: { backgroundColor: (darkMode ? '#1B1B27' : '#fff'), borderRadius: 18, padding: 17, flexDirection: 'row', alignItems: 'center', marginBottom: 16, borderWidth: 1, borderColor: (darkMode ? '#3A3A4A' : '#E8E5F5'), elevation: darkMode ? 0 : 2 },
+    introIcon: { width: 58, height: 58, borderRadius: 16, backgroundColor: (darkMode ? '#292440' : '#F0EDFF'), alignItems: 'center', justifyContent: 'center' },
     introText: { flex: 1, marginLeft: 13 },
-    pageTitle: { fontSize: 20, fontWeight: '800', color: '#202020' },
-    pageSubtitle: { fontSize: 12, color: '#777', lineHeight: 18, marginTop: 3 },
-    sectionCard: { backgroundColor: '#fff', borderRadius: 18, padding: 18, marginBottom: 16, borderWidth: 1, borderColor: '#E5E7EB', elevation: 2 },
+    pageTitle: { fontSize: 20, fontWeight: '800', color: (darkMode ? '#FFFFFF' : '#202020') },
+    pageSubtitle: { fontSize: 12, color: (darkMode ? '#B8B8C7' : '#777'), lineHeight: 18, marginTop: 3 },
+    sectionCard: { backgroundColor: (darkMode ? '#1B1B27' : '#fff'), borderRadius: 18, padding: 18, marginBottom: 16, borderWidth: 1, borderColor: (darkMode ? '#3A3A4A' : '#E5E7EB'), elevation: darkMode ? 0 : 2 },
     sectionHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 18 },
     sectionHeaderRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-    sectionIcon: { width: 42, height: 42, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: '#F0EDFF', marginRight: 11 },
-    sectionTitle: { fontSize: 16, fontWeight: '800', color: '#202020' },
+    sectionIcon: { width: 42, height: 42, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: (darkMode ? '#292440' : '#F0EDFF'), marginRight: 11 },
+    sectionTitle: { fontSize: 16, fontWeight: '800', color: (darkMode ? '#FFFFFF' : '#202020') },
     field: { marginBottom: 16 },
-    fieldLabel: { fontSize: 13, fontWeight: '700', color: '#374151', marginBottom: 8 },
-    input: { minHeight: 50, borderWidth: 1, borderColor: '#D1D5DB', borderRadius: 12, backgroundColor: '#fff', paddingHorizontal: 14, fontSize: 15, color: '#111827' },
+    fieldLabel: { fontSize: 13, fontWeight: '700', color: (darkMode ? '#FFFFFF' : '#374151'), marginBottom: 8 },
+    input: { minHeight: 50, borderWidth: 1, borderColor: (darkMode ? '#3A3A4A' : '#D1D5DB'), borderRadius: 12, backgroundColor: (darkMode ? '#1B1B27' : '#fff'), paddingHorizontal: 14, fontSize: 15, color: (darkMode ? '#FFFFFF' : '#111827') },
     multilineInput: { minHeight: 110, paddingTop: 13, textAlignVertical: 'top' },
     twoColumn: { flexDirection: 'row', gap: 12 },
     imageHelperRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-    helperText: { fontSize: 12, color: '#6B7280', lineHeight: 18, marginBottom: 12 },
-    imageCountText: { color: '#6C4DFF', fontSize: 12, fontWeight: '800' },
+    helperText: { fontSize: 12, color: (darkMode ? '#B8B8C7' : '#6B7280'), lineHeight: 18, marginBottom: 12 },
+    imageCountText: { color: (darkMode ? '#B5A8FF' : '#6C4DFF'), fontSize: 12, fontWeight: '800' },
     imageGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
-    imageWrapper: { width: 94, height: 94, borderRadius: 14, overflow: 'hidden', backgroundColor: '#F0EDFF' },
+    imageWrapper: { width: 94, height: 94, borderRadius: 14, overflow: 'hidden', backgroundColor: (darkMode ? '#292440' : '#F0EDFF') },
     packageImage: { width: '100%', height: '100%', resizeMode: 'cover' },
     removeImageButton: { position: 'absolute', right: 5, top: 5, width: 24, height: 24, borderRadius: 12, backgroundColor: 'rgba(0,0,0,0.65)', alignItems: 'center', justifyContent: 'center' },
-    addImageBox: { width: 94, height: 94, borderRadius: 14, borderWidth: 1.5, borderStyle: 'dashed', borderColor: '#BDB0FF', alignItems: 'center', justifyContent: 'center', backgroundColor: '#FAF8FF' },
-    addImageText: { color: '#6C4DFF', fontSize: 11, fontWeight: '800', marginTop: 5 },
+    addImageBox: { width: 94, height: 94, borderRadius: 14, borderWidth: 1.5, borderStyle: 'dashed', borderColor: '#BDB0FF', alignItems: 'center', justifyContent: 'center', backgroundColor: (darkMode ? '#292440' : '#FAF8FF') },
+    addImageText: { color: (darkMode ? '#B5A8FF' : '#6C4DFF'), fontSize: 11, fontWeight: '800', marginTop: 5 },
     smallAddButton: { backgroundColor: '#6C4DFF', minHeight: 40, paddingHorizontal: 13, borderRadius: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5 },
     smallAddText: { color: '#fff', fontSize: 12, fontWeight: '800' },
-    componentCard: { backgroundColor: '#FCFBFF', borderRadius: 15, borderWidth: 1, borderColor: '#EBE7F7', padding: 14, marginTop: 12 },
+    componentCard: { backgroundColor: (darkMode ? '#15151F' : '#FCFBFF'), borderRadius: 15, borderWidth: 1, borderColor: (darkMode ? '#3A3A4A' : '#EBE7F7'), padding: 14, marginTop: 12 },
     componentHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 15 },
     componentNumber: { width: 36, height: 36, borderRadius: 12, backgroundColor: '#6C4DFF', alignItems: 'center', justifyContent: 'center' },
     componentNumberText: { color: '#fff', fontWeight: '800' },
-    componentTitle: { flex: 1, marginLeft: 10, fontSize: 15, fontWeight: '800', color: '#202020' },
+    componentTitle: { flex: 1, marginLeft: 10, fontSize: 15, fontWeight: '800', color: (darkMode ? '#FFFFFF' : '#202020') },
     deleteComponent: { padding: 5 },
     componentImageRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 16, gap: 10 },
-    componentImageWrapper: { width: 76, height: 76, borderRadius: 12, overflow: 'hidden', backgroundColor: '#F0EDFF' },
+    componentImageWrapper: { width: 76, height: 76, borderRadius: 12, overflow: 'hidden', backgroundColor: (darkMode ? '#292440' : '#F0EDFF') },
     componentImage: { width: '100%', height: '100%', resizeMode: 'cover' },
     removeSmallImage: { position: 'absolute', top: 4, right: 4, width: 20, height: 20, borderRadius: 10, backgroundColor: 'rgba(0,0,0,0.65)', alignItems: 'center', justifyContent: 'center' },
-    componentImageButton: { minHeight: 44, borderWidth: 1, borderColor: '#DCD5F5', borderRadius: 12, paddingHorizontal: 13, flexDirection: 'row', alignItems: 'center', gap: 7, backgroundColor: '#fff' },
-    componentImageButtonText: { color: '#6C4DFF', fontSize: 12, fontWeight: '800' },
+    componentImageButton: { minHeight: 44, borderWidth: 1, borderColor: (darkMode ? '#3A3A4A' : '#DCD5F5'), borderRadius: 12, paddingHorizontal: 13, flexDirection: 'row', alignItems: 'center', gap: 7, backgroundColor: (darkMode ? '#1B1B27' : '#fff') },
+    componentImageButtonText: { color: (darkMode ? '#B5A8FF' : '#6C4DFF'), fontSize: 12, fontWeight: '800' },
     sizeGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 16 },
-    sizeChip: { minWidth: 55, paddingHorizontal: 12, paddingVertical: 9, borderRadius: 11, borderWidth: 1, borderColor: '#E1DCEC', backgroundColor: '#fff', alignItems: 'center' },
-    sizeChipActive: { backgroundColor: '#F0EDFF', borderColor: '#BDB0FF' },
-    sizeChipText: { color: '#555', fontSize: 12, fontWeight: '700' },
-    sizeChipTextActive: { color: '#5840D9' },
-    switchRow: { flexDirection: 'row', alignItems: 'center', paddingTop: 13, marginTop: 5, borderTopWidth: 1, borderTopColor: '#EEEAF4' },
-    switchTitle: { color: '#333', fontSize: 13, fontWeight: '700' },
-    switchSubtitle: { color: '#888', fontSize: 11, marginTop: 3 },
-    warningText: { color: '#A15C00', fontSize: 11, lineHeight: 17, marginBottom: 10 },
-    errorBanner: { flexDirection: 'row', alignItems: 'flex-start', backgroundColor: '#FEF2F2', borderRadius: 12, padding: 12, marginBottom: 15 },
-    errorBannerText: { flex: 1, color: '#991B1B', fontSize: 12, lineHeight: 18, marginLeft: 7 },
+    sizeChip: { minWidth: 55, paddingHorizontal: 12, paddingVertical: 9, borderRadius: 11, borderWidth: 1, borderColor: (darkMode ? '#3A3A4A' : '#E1DCEC'), backgroundColor: (darkMode ? '#1B1B27' : '#fff'), alignItems: 'center' },
+    sizeChipActive: { backgroundColor: (darkMode ? '#292440' : '#F0EDFF'), borderColor: '#BDB0FF' },
+    sizeChipText: { color: (darkMode ? '#B8B8C7' : '#555'), fontSize: 12, fontWeight: '700' },
+    sizeChipTextActive: { color: (darkMode ? '#B5A8FF' : '#5840D9') },
+    switchRow: { flexDirection: 'row', alignItems: 'center', paddingTop: 13, marginTop: 5, borderTopWidth: 1, borderTopColor: (darkMode ? '#3A3A4A' : '#EEEAF4') },
+    switchTitle: { color: (darkMode ? '#FFFFFF' : '#333'), fontSize: 13, fontWeight: '700' },
+    switchSubtitle: { color: (darkMode ? '#B8B8C7' : '#888'), fontSize: 11, marginTop: 3 },
+    warningText: { color: (darkMode ? '#FCD34D' : '#A15C00'), fontSize: 11, lineHeight: 17, marginBottom: 10 },
+    errorBanner: { flexDirection: 'row', alignItems: 'flex-start', backgroundColor: (darkMode ? '#3B2028' : '#FEF2F2'), borderRadius: 12, padding: 12, marginBottom: 15 },
+    errorBannerText: { flex: 1, color: (darkMode ? '#FDA4AF' : '#991B1B'), fontSize: 12, lineHeight: 18, marginLeft: 7 },
     createButton: { minHeight: 54, borderRadius: 15, backgroundColor: '#6C4DFF', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginTop: 2 },
     createButtonDisabled: { opacity: 0.65 },
     createButtonText: { color: '#fff', fontSize: 15, fontWeight: '800' },
-    cancelButton: { minHeight: 50, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: '#fff', borderWidth: 1, borderColor: '#E1DCEC', marginTop: 10 },
-    cancelButtonText: { color: '#555', fontSize: 14, fontWeight: '800' },
-    centerContainer: { flex: 1, backgroundColor: '#F6F4FF', justifyContent: 'center', alignItems: 'center', paddingHorizontal: 30 },
-    loadingText: { marginTop: 12, color: '#6C4DFF', fontSize: 14, fontWeight: '600' },
-    errorTitle: { marginTop: 16, color: '#16162E', fontSize: 21, fontWeight: '800', textAlign: 'center' },
-    errorMessage: { marginTop: 8, color: '#777', fontSize: 13, lineHeight: 19, textAlign: 'center' },
+    cancelButton: { minHeight: 50, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: (darkMode ? '#1B1B27' : '#fff'), borderWidth: 1, borderColor: (darkMode ? '#3A3A4A' : '#E1DCEC'), marginTop: 10 },
+    cancelButtonText: { color: (darkMode ? '#B8B8C7' : '#555'), fontSize: 14, fontWeight: '800' },
+    centerContainer: { flex: 1, backgroundColor: (darkMode ? '#101018' : '#F6F4FF'), justifyContent: 'center', alignItems: 'center', paddingHorizontal: 30 },
+    loadingText: { marginTop: 12, color: (darkMode ? '#B5A8FF' : '#6C4DFF'), fontSize: 14, fontWeight: '600' },
+    errorTitle: { marginTop: 16, color: (darkMode ? '#FFFFFF' : '#16162E'), fontSize: 21, fontWeight: '800', textAlign: 'center' },
+    errorMessage: { marginTop: 8, color: (darkMode ? '#B8B8C7' : '#777'), fontSize: 13, lineHeight: 19, textAlign: 'center' },
     backButton: { marginTop: 20, backgroundColor: '#6C4DFF', paddingHorizontal: 24, paddingVertical: 12, borderRadius: 13 },
     backButtonText: { color: '#fff', fontSize: 13, fontWeight: '800' },
 });

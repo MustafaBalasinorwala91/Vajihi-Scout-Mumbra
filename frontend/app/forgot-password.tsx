@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, Image, TextInput, ActivityIndicator, KeyboardAvoidingView, Platform, ScrollView } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
@@ -38,6 +38,26 @@ export default function ForgotPasswordScreen() {
   const [showConfirm, setShowConfirm] = useState(false);
   const [stage, setStage] = useState<'send' | 'verify' | 'reset' | 'done'>('send');
   const [lastSent, setLastSent] = useState(0);
+  const [remaining, setRemaining] = useState(0);
+
+  useEffect(() => {
+    const updateCountdown = () => {
+      setRemaining(
+        Math.max(
+          0,
+          Math.ceil((lastSent + 60000 - Date.now()) / 1000)
+        )
+      );
+    };
+
+    updateCountdown();
+
+    if (!lastSent) return;
+
+    const timer = setInterval(updateCountdown, 1000);
+
+    return () => clearInterval(timer);
+  }, [lastSent]);
   async function submit() {
     if (busy.current || stage === 'done') return;
     setError(''); setSuccess('');
@@ -54,7 +74,10 @@ export default function ForgotPasswordScreen() {
       if (stage === 'send') {
         setLastSent(Date.now());
         await api.post('/auth/send-reset-otp', { username });
-        setOtp(''); setStage('verify'); setSuccess('OTP sent. Check your registered email.');
+        setOtp(''); setStage('verify');
+        setSuccess(
+          'If your account has a registered email, an OTP will be sent. Please check your inbox and Spam folder.'
+        );
       } else if (stage === 'verify') {
         await api.post('/auth/verify-reset-otp', { username, otp });
         setStage('reset'); setSuccess('OTP verified. Choose a new password.');
@@ -85,7 +108,15 @@ export default function ForgotPasswordScreen() {
       <Ionicons name="lock-closed-outline" size={20} color={theme.subtitle} />
       <TextInput accessibilityLabel="Confirm Password" placeholder="Confirm Password" placeholderTextColor={theme.placeholder} style={[styles.input, { color: theme.title }]} value={confirm} onChangeText={setConfirm} secureTextEntry={!showConfirm} autoCapitalize="none" autoCorrect={false} editable={!loading} />
       <TouchableOpacity style={styles.eye} accessibilityRole="button" accessibilityLabel={showConfirm ? "Hide password" : "Show password"} onPress={() => setShowConfirm(v => !v)}><Ionicons name={showConfirm ? "eye-off-outline" : "eye-outline"} size={20} color={theme.subtitle} /></TouchableOpacity>
-    </View><Text style={[styles.hint, { color: theme.subtitle }]}>{passwordHint}</Text></>}<TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: loading, busy: loading }} disabled={loading} onPress={submit} style={[styles.button, { backgroundColor: theme.primary, opacity: loading ? 0.7 : 1 }]}>{loading ? <ActivityIndicator color={theme.onPrimary} /> : <Text style={[styles.buttonText, { color: theme.onPrimary }]}>{stage === "send" ? "Send OTP" : stage === "verify" ? "Verify OTP" : "Reset Password"}</Text>}</TouchableOpacity>{stage !== "send" && <TouchableOpacity accessibilityRole="button" disabled={loading} style={styles.link} onPress={restart}><Text style={[styles.linkText, { color: theme.accent }]}>Request another OTP / Change ITS number</Text></TouchableOpacity>}</>}<TouchableOpacity accessibilityRole="button" disabled={loading} style={styles.link} onPress={() => router.replace('/login')}><Text style={[styles.linkText, { color: theme.accent }]}>Back to Login</Text></TouchableOpacity></View></ScrollView></KeyboardAvoidingView></SafeAreaView>);
+    </View><Text style={[styles.hint, { color: theme.subtitle }]}>{passwordHint}</Text></>}<TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: loading, busy: loading }} disabled={
+      loading || (stage === 'send' && remaining > 0)
+    } onPress={submit} style={[styles.button, { backgroundColor: theme.primary, opacity: loading ? 0.7 : 1 }]}>{loading ? <ActivityIndicator color={theme.onPrimary} /> : <Text style={[styles.buttonText, { color: theme.onPrimary }]}>{stage === "send"
+      ? remaining > 0
+        ? `Resend OTP in ${remaining}s`
+        : "Send OTP"
+      : stage === "verify"
+        ? "Verify OTP"
+        : "Reset Password"}</Text>}</TouchableOpacity>{stage !== "send" && <TouchableOpacity accessibilityRole="button" disabled={loading} style={styles.link} onPress={restart}><Text style={[styles.linkText, { color: theme.accent }]}>Request another OTP / Change ITS number</Text></TouchableOpacity>}</>}<TouchableOpacity accessibilityRole="button" disabled={loading} style={styles.link} onPress={() => router.replace('/login')}><Text style={[styles.linkText, { color: theme.accent }]}>Back to Login</Text></TouchableOpacity></View></ScrollView></KeyboardAvoidingView></SafeAreaView>);
 }
 
 const styles = StyleSheet.create({

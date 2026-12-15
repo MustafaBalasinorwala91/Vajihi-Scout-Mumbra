@@ -265,36 +265,28 @@ export function getCurrentFeeYear(): number {
     );
 }
 
-export function getFeeErrorMessage(
-    error: unknown
-): string {
-
+export function getFeeErrorMessage(error: unknown): string {
+    const fallback = 'Something went wrong. Please try again.';
+    if (typeof error !== 'object' || error === null) return fallback;
     const apiError = error as {
-        response?: {
-            data?: {
-                detail?: unknown;
-            };
-        };
-        message?: string;
+        response?: { data?: { detail?: unknown }; status?: number };
+        message?: unknown;
+        code?: string;
     };
-
-    const detail =
-        apiError?.response?.data?.detail;
-
-    if (typeof detail === 'string') {
-        return detail;
-    }
-
+    const detail = apiError.response?.data?.detail;
+    if (typeof detail === 'string' && detail.trim()) return detail;
     if (Array.isArray(detail)) {
-        return detail
-            .map((item) =>
-                item?.msg || 'Invalid input'
-            )
-            .join('\n');
+        const messages = detail.map((item: unknown) => {
+            if (typeof item === 'object' && item !== null && 'msg' in item && typeof item.msg === 'string') return item.msg;
+            return 'Invalid input';
+        });
+        if (messages.length) return messages.join('\n');
     }
-
-    return apiError?.message
-        || 'Something went wrong. Please try again.';
+    if (apiError.response?.status === 401) return 'Your session has expired. Please sign in again.';
+    if (apiError.response?.status === 403) return 'You do not have permission to perform this operation.';
+    if (apiError.code === 'ECONNABORTED' || apiError.code === 'ETIMEDOUT') return 'The request timed out. Refresh records before retrying any payment or other update.';
+    if (apiError.code === 'ERR_NETWORK') return 'Unable to reach the server. Check your connection and refresh records before retrying any update.';
+    return typeof apiError.message === 'string' && apiError.message.trim() ? apiError.message : fallback;
 }
 
 export const feeService = {
@@ -337,7 +329,7 @@ export const feeService = {
     ): Promise<MemberAnnualFeesResponse> {
 
         const response = await api.get(
-            `/fees/user/${userId}/annual`,
+            `/fees/user/${encodeURIComponent(userId)}/annual`,
             {
                 params: { year },
                 withCredentials: true,
@@ -413,7 +405,7 @@ export const feeService = {
     ) {
 
         const response = await api.put(
-            `/fees/${feeId}/correct`,
+            `/fees/${encodeURIComponent(feeId)}/correct`,
             data,
             {
                 withCredentials: true,
@@ -430,7 +422,7 @@ export const feeService = {
     ) {
 
         const response = await api.post(
-            `/fees/${feeId}/restore`,
+            `/fees/${encodeURIComponent(feeId)}/restore`,
             { reason },
             {
                 withCredentials: true,
@@ -479,7 +471,6 @@ export const feeService = {
 
     // GET ALL DETAILED FEES
     async getAllDetailedFees(): Promise<DetailedFeeRecord[]> {
-        console.log('API BASE URL:', api.defaults.baseURL);
         const response = await api.get('/fees/all-detailed', {
             withCredentials: true,
         });
@@ -519,7 +510,7 @@ export const feeService = {
     ) {
 
         const response = await api.delete(
-            `/fees/${feeId}`,
+            `/fees/${encodeURIComponent(feeId)}`,
             {
                 data: { reason },
                 withCredentials: true,
@@ -533,7 +524,7 @@ export const feeService = {
     async generateMonthlyFees(month: string) {
 
         const response = await api.post(
-            `/admin/generate-fees/${month}`,
+            `/admin/generate-fees/${encodeURIComponent(month)}`,
             {},
             {
                 withCredentials: true,
@@ -588,7 +579,7 @@ export const feeService = {
                 ? (totalPaid / (totalPaid + totalDue)) * 100
                 : 0;
 
-        const currentMonth = new Date().toISOString().slice(0, 7);
+        const currentMonth = getTodayIST().slice(0, 7);
 
         const thisMonthDue = fees
             .filter(

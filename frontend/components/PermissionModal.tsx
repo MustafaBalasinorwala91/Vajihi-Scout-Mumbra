@@ -1,413 +1,48 @@
-import { wp, hp } from '../utils/responsive';
-import { rf } from '../utils/fonts';
-import React, { useEffect, useState } from 'react';
-import {
-    Modal,
-    View,
-    Text,
-    StyleSheet,
-    TouchableOpacity,
-    Switch,
-    ScrollView,
-    ActivityIndicator,
-    Alert,
-} from 'react-native';
-
+import React, { useEffect, useRef, useState } from 'react';
+import { Modal, View, Text, StyleSheet, TouchableOpacity, Switch, ScrollView, ActivityIndicator, Alert } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
-
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useTheme } from '../contexts/ThemeContext';
+import { useAuth } from '../contexts/AuthContext';
 import { updateUserPermissions } from '../services/adminService';
-
-interface Props {
-
-    visible: boolean;
-
-    user: any;
-
-    onClose: () => void;
-
-    onSave?: () => void;
-}
-
-export default function PermissionModal({
-    visible,
-    user,
-    onClose,
-    onSave,
-}: Props) {
-
-    const [loading, setLoading] = useState(false);
-
-    const [permissions, setPermissions] = useState({
-        attendance: false,
-        inventory: false,
-        fees: false,
-        uniforms: false,
-        members: false,
-    });
-
-    useEffect(() => {
-
-        if (user) {
-
-            setPermissions({
-
-                attendance:
-                    user.permissions?.attendance || false,
-
-                inventory:
-                    user.permissions?.inventory || false,
-
-                fees:
-                    user.permissions?.fees || false,
-
-                uniforms:
-                    user.permissions?.uniforms || false,
-
-                members:
-                    user.permissions?.members || false,
-            });
-        }
-
-    }, [user]);
-
-    const togglePermission = (key: keyof typeof permissions) => {
-
-        setPermissions(prev => ({
-            ...prev,
-            [key]: !prev[key],
-        }));
-
+import { rf } from '../utils/fonts';
+const items = [
+    { key: 'attendance', label: 'Attendance Access', icon: 'calendar' },
+    { key: 'inventory', label: 'Inventory Access', icon: 'cube' },
+    { key: 'fees', label: 'Fees Access', icon: 'cash' },
+    { key: 'uniforms', label: 'Uniforms Access', icon: 'shirt' },
+    { key: 'members', label: 'Members Management', icon: 'people' },
+] as const;
+type Permissions = Record<typeof items[number]['key'], boolean>;
+interface Props { visible: boolean; user: { user_id: string; name: string; role?: string; permissions?: Partial<Permissions> } | null; onClose: () => void; onSave?: () => void; }
+export default function PermissionModal({ visible, user, onClose, onSave }: Props) {
+    const { theme } = useTheme(); const { user: currentUser } = useAuth(); const insets = useSafeAreaInsets();
+    const [loading, setLoading] = useState(false); const lock = useRef(false);
+    const [permissions, setPermissions] = useState<Permissions>({ attendance: false, inventory: false, fees: false, uniforms: false, members: false });
+    useEffect(() => { if (visible && user) setPermissions({ attendance: user.permissions?.attendance === true, inventory: user.permissions?.inventory === true, fees: user.permissions?.fees === true, uniforms: user.permissions?.uniforms === true, members: user.permissions?.members === true }); }, [visible, user]);
+    const allowed = currentUser?.role === 'admin' && !!user?.user_id && user.role !== 'admin' && user.user_id !== currentUser.user_id;
+    const close = () => { if (!lock.current) onClose(); };
+    const save = async () => {
+        if (!allowed || !user || lock.current) return;
+        lock.current = true; setLoading(true);
+        try { await updateUserPermissions(user.user_id, permissions); }
+        catch { Alert.alert('Error', 'Permission update could not be confirmed. Close and refresh before retrying.'); lock.current = false; setLoading(false); return; }
+        lock.current = false; setLoading(false); onClose(); onSave?.(); Alert.alert('Success', 'Permissions updated successfully');
     };
-
-    const handleSave = async () => {
-
-        try {
-
-            setLoading(true);
-
-            const response = await updateUserPermissions(
-                user.user_id,
-                permissions
-            );
-
-            Alert.alert(
-                'Success',
-                response.message || 'Permissions updated successfully'
-            );
-            onSave?.();
-            onClose();
-
-        } catch (error) {
-
-            console.error(error);
-
-            Alert.alert(
-                'Error',
-                'Failed to update permissions'
-            );
-
-        } finally {
-
-            setLoading(false);
-
-        }
-
-    };
-
-    const permissionItems = [
-        {
-            key: 'attendance',
-            label: 'Attendance Access',
-            icon: 'calendar',
-        },
-        {
-            key: 'inventory',
-            label: 'Inventory Access',
-            icon: 'cube',
-        },
-        {
-            key: 'fees',
-            label: 'Fees Access',
-            icon: 'cash',
-        },
-        {
-            key: 'uniforms',
-            label: 'Uniforms Access',
-            icon: 'shirt',
-        },
-        {
-            key: 'members',
-            label: 'Members Management',
-            icon: 'people',
-        },
-    ];
-
-    return (
-
-        <Modal
-            visible={visible}
-            animationType="slide"
-            transparent
-        >
-
-            <View style={styles.overlay}>
-
-                <View style={styles.modalContainer}>
-
-                    <LinearGradient
-                        colors={['#7B2FF7', '#9D4EDD']}
-                        style={styles.header}
-                    >
-
-                        <Text style={styles.title}>
-                            Manage Permissions
-                        </Text>
-
-                        <Text style={styles.subtitle}>
-                            {user?.name}
-                        </Text>
-
-                    </LinearGradient>
-
-                    <ScrollView
-                        showsVerticalScrollIndicator={false}
-                    >
-
-                        {permissionItems.map((item) => (
-
-                            <View
-                                key={item.key}
-                                style={styles.permissionCard}
-                            >
-
-                                <View style={styles.leftSection}>
-
-                                    <View style={styles.iconContainer}>
-                                        <Ionicons
-                                            name={item.icon as any}
-                                            size={rf(18)}
-                                            color="#7B2FF7"
-                                        />
-                                    </View>
-
-                                    <Text style={styles.permissionLabel}>
-                                        {item.label}
-                                    </Text>
-
-                                </View>
-
-                                <Switch
-                                    value={
-                                        permissions[
-                                        item.key as keyof typeof permissions
-                                        ]
-                                    }
-                                    onValueChange={() =>
-                                        togglePermission(
-                                            item.key as keyof typeof permissions
-                                        )
-                                    }
-                                />
-
-                            </View>
-
-                        ))}
-
-                    </ScrollView>
-
-                    <View style={styles.footer}>
-
-                        <TouchableOpacity
-                            style={styles.cancelButton}
-                            onPress={onClose}
-                        >
-
-                            <Text style={styles.cancelText}>
-                                Cancel
-                            </Text>
-
-                        </TouchableOpacity>
-
-                        <TouchableOpacity
-                            onPress={handleSave}
-                            activeOpacity={0.8}
-                        >
-
-                            <LinearGradient
-                                colors={['#7B2FF7', '#9D4EDD']}
-                                style={styles.saveButton}
-                            >
-
-                                {loading ? (
-
-                                    <ActivityIndicator color="#fff" />
-
-                                ) : (
-
-                                    <Text style={styles.saveText}>
-                                        Save Permissions
-                                    </Text>
-
-                                )}
-
-                            </LinearGradient>
-
-                        </TouchableOpacity>
-
-                    </View>
-
-                </View>
-
+    return <Modal visible={visible && allowed} animationType="slide" transparent onRequestClose={close}>
+        <View style={[styles.overlay, { backgroundColor: theme.overlay, paddingTop: insets.top + 12, paddingBottom: insets.bottom + 12 }]}>
+            <View style={[styles.modal, { backgroundColor: theme.card }]}>
+                <LinearGradient colors={['#7B2FF7', '#9D4EDD']} style={styles.header}><Text style={styles.title}>Manage Permissions</Text><Text style={styles.subtitle}>{user?.name}</Text></LinearGradient>
+                <ScrollView showsVerticalScrollIndicator={false}>
+                    {items.map(item => <View key={item.key} style={[styles.permissionCard, { borderBottomColor: theme.divider }]}>
+                        <View style={styles.leftSection}><View style={[styles.iconContainer, { backgroundColor: theme.iconBackground }]}><Ionicons name={item.icon} size={rf(18)} color={theme.accent} /></View><Text style={[styles.permissionLabel, { color: theme.title }]}>{item.label}</Text></View>
+                        <Switch accessibilityLabel={item.label} disabled={loading} value={permissions[item.key]} onValueChange={value => { if (!lock.current) setPermissions(prev => ({ ...prev, [item.key]: value })); }} />
+                    </View>)}
+                </ScrollView>
+                <View style={styles.footer}><TouchableOpacity disabled={loading} onPress={close} style={[styles.cancelButton, { borderColor: theme.inputBorder }]}><Text style={{ color: theme.subtitle, fontWeight: '600', fontSize: rf(14) }}>Cancel</Text></TouchableOpacity><TouchableOpacity disabled={loading} onPress={save} style={{ flex: 1.4 }}><LinearGradient colors={['#7B2FF7', '#9D4EDD']} style={styles.saveButton}>{loading ? <ActivityIndicator color="#fff" /> : <Text style={styles.saveText}>Save Permissions</Text>}</LinearGradient></TouchableOpacity></View>
             </View>
-
-        </Modal>
-
-    );
-
+        </View>
+    </Modal>;
 }
-
-const styles = StyleSheet.create({
-
-    overlay: {
-        flex: 1,
-        backgroundColor: 'rgba(0,0,0,0.5)',
-
-        justifyContent: 'center',
-
-        paddingHorizontal: wp('5%'),
-        paddingVertical: hp('2%'),
-    },
-
-    modalContainer: {
-        backgroundColor: '#fff',
-
-        borderRadius: wp('6%'),
-
-        overflow: 'hidden',
-
-        maxHeight: hp('85%'),
-    },
-
-    header: {
-        paddingHorizontal: wp('6%'),
-        paddingVertical: hp('3%'),
-    },
-
-    title: {
-        color: '#fff',
-
-        fontSize: rf(22),
-
-        fontWeight: '700',
-    },
-
-    subtitle: {
-        color: '#E9D5FF',
-
-        marginTop: hp('0.5%'),
-
-        fontSize: rf(14),
-    },
-
-    permissionCard: {
-        flexDirection: 'row',
-
-        justifyContent: 'space-between',
-
-        alignItems: 'center',
-
-        paddingHorizontal: wp('5%'),
-        paddingVertical: hp('2%'),
-
-        borderBottomWidth: 1,
-        borderBottomColor: '#F1F1F1',
-    },
-
-    leftSection: {
-        flexDirection: 'row',
-
-        alignItems: 'center',
-
-        flex: 1,
-
-        paddingRight: wp('3%'),
-    },
-
-    iconContainer: {
-        width: wp('10%'),
-        height: wp('10%'),
-
-        borderRadius: wp('3%'),
-
-        backgroundColor: '#F3E8FF',
-
-        justifyContent: 'center',
-        alignItems: 'center',
-
-        marginRight: wp('3.5%'),
-    },
-
-    permissionLabel: {
-        flex: 1,
-
-        fontSize: rf(14),
-
-        fontWeight: '600',
-
-        color: '#222',
-    },
-
-    footer: {
-        flexDirection: 'row',
-
-        paddingHorizontal: wp('5%'),
-        paddingVertical: hp('2.2%'),
-    },
-
-    cancelButton: {
-        flex: 1,
-
-        marginRight: wp('2.5%'),
-
-        borderWidth: 1,
-        borderColor: '#DDD',
-
-        borderRadius: wp('3.5%'),
-
-        justifyContent: 'center',
-        alignItems: 'center',
-
-        minHeight: hp('6%'),
-    },
-
-    cancelText: {
-        color: '#555',
-
-        fontWeight: '600',
-
-        fontSize: rf(14),
-    },
-
-    saveButton: {
-        paddingHorizontal: wp('5%'),
-        paddingVertical: hp('1.8%'),
-
-        borderRadius: wp('3.5%'),
-
-        justifyContent: 'center',
-        alignItems: 'center',
-
-        minWidth: wp('35%'),
-        minHeight: hp('6%'),
-    },
-
-    saveText: {
-        color: '#fff',
-
-        fontWeight: '700',
-
-        fontSize: rf(14),
-    },
-
-});
+const styles = StyleSheet.create({ overlay: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 18 }, modal: { width: '100%', maxWidth: 560, maxHeight: '95%', borderRadius: 24, overflow: 'hidden' }, header: { padding: 24 }, title: { color: '#fff', fontSize: rf(22), fontWeight: '700' }, subtitle: { color: '#E9D5FF', marginTop: 4, fontSize: rf(14) }, permissionCard: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 18, borderBottomWidth: 1 }, leftSection: { flexDirection: 'row', alignItems: 'center', flex: 1, paddingRight: 12 }, iconContainer: { width: 40, height: 40, borderRadius: 12, alignItems: 'center', justifyContent: 'center', marginRight: 14 }, permissionLabel: { flex: 1, fontSize: rf(14), fontWeight: '600' }, footer: { flexDirection: 'row', padding: 18, gap: 10 }, cancelButton: { flex: 1, borderWidth: 1, borderRadius: 14, alignItems: 'center', justifyContent: 'center', minHeight: 48 }, saveButton: { minHeight: 48, padding: 12, borderRadius: 14, alignItems: 'center', justifyContent: 'center' }, saveText: { color: '#fff', fontSize: rf(14), fontWeight: '700', textAlign: 'center' } });

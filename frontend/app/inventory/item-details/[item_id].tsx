@@ -1,4 +1,8 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useTheme } from '../../../contexts/ThemeContext';
+import { useIsFocused } from '@react-navigation/native';
+import { StatusBar } from 'expo-status-bar';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
     View,
     Text,
@@ -52,7 +56,13 @@ interface InventoryItem {
 }
 
 export default function InventoryItemDetailsScreen() {
+    const { darkMode } = useTheme();
+    const styles = makeStyles(darkMode);
+
     const router = useRouter();
+    const isFocused = useIsFocused();
+    const insets = useSafeAreaInsets();
+    const mutationLock = useRef(false);
     const { user, hasPermission } = useAuth();
 
     const isAdmin = user?.role === 'admin';
@@ -132,8 +142,8 @@ export default function InventoryItemDetailsScreen() {
     }, [item_id]);
 
     useEffect(() => {
-        loadItem();
-    }, [loadItem]);
+        if (isFocused) void loadItem();
+    }, [loadItem, isFocused]);
 
     const handleRefresh = async () => {
         setRefreshing(true);
@@ -163,6 +173,11 @@ export default function InventoryItemDetailsScreen() {
     };
 
     const deleteItem = async () => {
+        if (mutationLock.current) return;
+        if (!item || item.assigned_quantity + item.repair_quantity + item.not_usable_quantity > 0) {
+            Alert.alert("Cannot delete", "Stock is assigned, under repair or not usable.");
+            return;
+        }
         if (!canDeleteInventory) {
             Alert.alert(
                 'Permission Required',
@@ -171,6 +186,7 @@ export default function InventoryItemDetailsScreen() {
             return;
         }
 
+        mutationLock.current = true;
         try {
             if (!item_id) {
                 return;
@@ -221,15 +237,18 @@ export default function InventoryItemDetailsScreen() {
                 err?.message ||
                 'Failed to delete inventory item.'
             );
+        } finally {
+            mutationLock.current = false;
         }
     };
 
     if (loading) {
         return (
             <View style={styles.centerContainer}>
+                {isFocused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <ActivityIndicator
                     size="large"
-                    color="#6C4DFF"
+                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                 />
 
                 <Text style={styles.loadingText}>
@@ -242,6 +261,7 @@ export default function InventoryItemDetailsScreen() {
     if (error || !item) {
         return (
             <View style={styles.centerContainer}>
+                {isFocused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <MaterialCommunityIcons
                     name="package-variant-remove"
                     size={54}
@@ -302,8 +322,9 @@ export default function InventoryItemDetailsScreen() {
             {/* Header */}
             <LinearGradient
                 colors={['#6C4DFF', '#8B6FFF']}
-                style={styles.header}
+                style={[styles.header, { paddingTop: insets.top + 20 }]}
             >
+                {isFocused && <StatusBar style="light" />}
                 <View style={styles.headerTop}>
                     <TouchableOpacity
                         style={styles.headerButton}
@@ -359,7 +380,7 @@ export default function InventoryItemDetailsScreen() {
                                         : 'package-variant-closed'
                                 }
                                 size={72}
-                                color="#6C4DFF"
+                                color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                             />
                         </View>
                     )}
@@ -368,7 +389,7 @@ export default function InventoryItemDetailsScreen() {
                         <Ionicons
                             name="images-outline"
                             size={14}
-                            color="#6C4DFF"
+                            color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                         />
                         <Text style={styles.imageLabelText}>
                             {images.length > 0
@@ -430,7 +451,7 @@ export default function InventoryItemDetailsScreen() {
                                     : 'package-variant-closed'
                             }
                             size={42}
-                            color="#6C4DFF"
+                            color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                         />
                     </View>
 
@@ -452,8 +473,8 @@ export default function InventoryItemDetailsScreen() {
                             {
                                 backgroundColor:
                                     item.active === false
-                                        ? '#FFF0F0'
-                                        : '#EAF9F0',
+                                        ? (darkMode ? '#3B2028' : '#FFF0F0')
+                                        : (darkMode ? '#16382B' : '#EAF9F0'),
                             },
                         ]}
                     >
@@ -475,8 +496,8 @@ export default function InventoryItemDetailsScreen() {
                                 {
                                     color:
                                         item.active === false
-                                            ? '#D64545'
-                                            : '#18864B',
+                                            ? (darkMode ? '#FDA4AF' : '#D64545')
+                                            : (darkMode ? '#86EFAC' : '#18864B'),
                                 },
                             ]}
                         >
@@ -498,8 +519,8 @@ export default function InventoryItemDetailsScreen() {
                             icon="layers-outline"
                             label="Total"
                             value={item.total_quantity}
-                            iconColor="#6C4DFF"
-                            backgroundColor="#F0EDFF"
+                            iconColor={(darkMode ? '#B5A8FF' : "#6C4DFF")}
+                            backgroundColor={(darkMode ? '#292440' : "#F0EDFF")}
                         />
 
                         <StockCard
@@ -507,23 +528,23 @@ export default function InventoryItemDetailsScreen() {
                             label="Available"
                             value={item.available_quantity}
                             iconColor="#22A06B"
-                            backgroundColor="#EAF9F0"
+                            backgroundColor={(darkMode ? '#16382B' : "#EAF9F0")}
                         />
 
                         <StockCard
                             icon="person-outline"
                             label="Assigned"
                             value={item.assigned_quantity}
-                            iconColor="#2878D8"
-                            backgroundColor="#EAF3FF"
+                            iconColor={(darkMode ? '#93C5FD' : "#2878D8")}
+                            backgroundColor={(darkMode ? '#1C304C' : "#EAF3FF")}
                         />
 
                         <StockCard
                             icon="construct-outline"
                             label="Repair"
                             value={item.repair_quantity}
-                            iconColor="#F59E0B"
-                            backgroundColor="#FFF6E5"
+                            iconColor={(darkMode ? '#FCD34D' : "#F59E0B")}
+                            backgroundColor={(darkMode ? '#3B2D16' : "#FFF6E5")}
                         />
 
                         <StockCard
@@ -531,7 +552,7 @@ export default function InventoryItemDetailsScreen() {
                             label="Not Usable"
                             value={item.not_usable_quantity}
                             iconColor="#E05A5A"
-                            backgroundColor="#FFF0F0"
+                            backgroundColor={(darkMode ? '#3B2028' : "#FFF0F0")}
                         />
                     </View>
                 </View>
@@ -604,7 +625,7 @@ export default function InventoryItemDetailsScreen() {
                                     <Ionicons
                                         name="document-text-outline"
                                         size={20}
-                                        color="#777"
+                                        color={(darkMode ? '#B8B8C7' : "#777")}
                                     />
                                 </View>
 
@@ -647,14 +668,14 @@ export default function InventoryItemDetailsScreen() {
                                             styles.issueIcon,
                                             {
                                                 backgroundColor:
-                                                    '#FFF6E5',
+                                                    (darkMode ? '#3B2D16' : '#FFF6E5'),
                                             },
                                         ]}
                                     >
                                         <MaterialCommunityIcons
                                             name="tools"
                                             size={20}
-                                            color="#F59E0B"
+                                            color={(darkMode ? '#FCD34D' : "#F59E0B")}
                                         />
                                     </View>
 
@@ -693,7 +714,7 @@ export default function InventoryItemDetailsScreen() {
                                             styles.issueIcon,
                                             {
                                                 backgroundColor:
-                                                    '#FFF0F0',
+                                                    (darkMode ? '#3B2028' : '#FFF0F0'),
                                             },
                                         ]}
                                     >
@@ -758,14 +779,14 @@ export default function InventoryItemDetailsScreen() {
                                 style={[
                                     styles.actionIcon,
                                     {
-                                        backgroundColor: '#F0EDFF',
+                                        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
                                     },
                                 ]}
                             >
                                 <Ionicons
                                     name="create-outline"
                                     size={22}
-                                    color="#6C4DFF"
+                                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                 />
                             </View>
 
@@ -782,7 +803,7 @@ export default function InventoryItemDetailsScreen() {
                             <Ionicons
                                 name="chevron-forward"
                                 size={21}
-                                color="#999"
+                                color={(darkMode ? '#B8B8C7' : "#999")}
                             />
                         </TouchableOpacity>
 
@@ -802,14 +823,14 @@ export default function InventoryItemDetailsScreen() {
                                 style={[
                                     styles.actionIcon,
                                     {
-                                        backgroundColor: '#EAF3FF',
+                                        backgroundColor: (darkMode ? '#1C304C' : '#EAF3FF'),
                                     },
                                 ]}
                             >
                                 <Ionicons
                                     name="person-add-outline"
                                     size={22}
-                                    color="#2878D8"
+                                    color={(darkMode ? '#93C5FD' : "#2878D8")}
                                 />
                             </View>
 
@@ -826,7 +847,7 @@ export default function InventoryItemDetailsScreen() {
                             <Ionicons
                                 name="chevron-forward"
                                 size={21}
-                                color="#999"
+                                color={(darkMode ? '#B8B8C7' : "#999")}
                             />
                         </TouchableOpacity>
 
@@ -846,14 +867,14 @@ export default function InventoryItemDetailsScreen() {
                                 style={[
                                     styles.actionIcon,
                                     {
-                                        backgroundColor: '#F0EDFF',
+                                        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
                                     },
                                 ]}
                             >
                                 <Ionicons
                                     name="time-outline"
                                     size={22}
-                                    color="#6C4DFF"
+                                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                 />
                             </View>
 
@@ -870,7 +891,7 @@ export default function InventoryItemDetailsScreen() {
                             <Ionicons
                                 name="chevron-forward"
                                 size={21}
-                                color="#999"
+                                color={(darkMode ? '#B8B8C7' : "#999")}
                             />
                         </TouchableOpacity>
 
@@ -883,7 +904,7 @@ export default function InventoryItemDetailsScreen() {
                                 <Ionicons
                                     name="trash-outline"
                                     size={21}
-                                    color="#D64545"
+                                    color={(darkMode ? '#FDA4AF' : "#D64545")}
                                 />
 
                                 <Text style={styles.deleteButtonText}>
@@ -921,6 +942,8 @@ function StockCard({
     iconColor: string;
     backgroundColor: string;
 }) {
+    const { darkMode } = useTheme();
+    const styles = makeStyles(darkMode);
     return (
         <View style={styles.stockCard}>
             <View
@@ -956,13 +979,15 @@ function InfoRow({
     label: string;
     value: string;
 }) {
+    const { darkMode } = useTheme();
+    const styles = makeStyles(darkMode);
     return (
         <View style={styles.infoRow}>
             <View style={styles.infoIcon}>
                 <Ionicons
                     name={icon}
                     size={20}
-                    color="#777"
+                    color={darkMode ? '#B8B8C7' : "#777"}
                 />
             </View>
 
@@ -982,10 +1007,10 @@ function InfoRow({
     );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (darkMode: boolean) => StyleSheet.create({
     container: {
         flex: 1,
-        backgroundColor: '#F7F7FB',
+        backgroundColor: (darkMode ? '#101018' : '#F7F7FB'),
     },
 
     header: {
@@ -1044,10 +1069,10 @@ const styles = StyleSheet.create({
         height: 230,
         borderRadius: 18,
         overflow: 'hidden',
-        backgroundColor: '#F0EDFF',
-        elevation: 2,
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
+        elevation: darkMode ? 0 : 2,
         shadowColor: '#000',
-        shadowOpacity: 0.06,
+        shadowOpacity: darkMode ? 0 : 0.06,
         shadowRadius: 8,
         shadowOffset: {
             width: 0,
@@ -1088,7 +1113,7 @@ const styles = StyleSheet.create({
         marginLeft: 5,
         fontSize: 11,
         fontWeight: '700',
-        color: '#4E3AAE',
+        color: (darkMode ? '#B5A8FF' : '#4E3AAE'),
     },
 
     thumbnailRow: {
@@ -1103,7 +1128,7 @@ const styles = StyleSheet.create({
         height: 64,
         borderRadius: 12,
         overflow: 'hidden',
-        backgroundColor: '#ECEAF6',
+        backgroundColor: (darkMode ? '#292440' : '#ECEAF6'),
         borderWidth: 2,
         borderColor: 'transparent',
     },
@@ -1119,15 +1144,15 @@ const styles = StyleSheet.create({
     },
 
     heroCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 18,
         padding: 16,
         flexDirection: 'row',
         alignItems: 'center',
         marginBottom: 20,
-        elevation: 2,
+        elevation: darkMode ? 0 : 2,
         shadowColor: '#000',
-        shadowOpacity: 0.05,
+        shadowOpacity: darkMode ? 0 : 0.05,
         shadowRadius: 8,
         shadowOffset: {
             width: 0,
@@ -1139,7 +1164,7 @@ const styles = StyleSheet.create({
         width: 64,
         height: 64,
         borderRadius: 18,
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         alignItems: 'center',
         justifyContent: 'center',
     },
@@ -1152,7 +1177,7 @@ const styles = StyleSheet.create({
     itemName: {
         fontSize: 19,
         fontWeight: '800',
-        color: '#202020',
+        color: (darkMode ? '#FFFFFF' : '#202020'),
     },
 
     categoryBadge: {
@@ -1161,11 +1186,11 @@ const styles = StyleSheet.create({
         paddingHorizontal: 10,
         paddingVertical: 4,
         borderRadius: 20,
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
     },
 
     categoryBadgeText: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 11,
         fontWeight: '700',
     },
@@ -1197,7 +1222,7 @@ const styles = StyleSheet.create({
     sectionTitle: {
         fontSize: 17,
         fontWeight: '800',
-        color: '#202020',
+        color: (darkMode ? '#FFFFFF' : '#202020'),
         marginBottom: 10,
     },
 
@@ -1210,12 +1235,12 @@ const styles = StyleSheet.create({
     stockCard: {
         width: '31.8%',
         minHeight: 115,
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 15,
         padding: 12,
         alignItems: 'center',
         justifyContent: 'center',
-        elevation: 1,
+        elevation: darkMode ? 0 : 1,
     },
 
     stockIcon: {
@@ -1230,17 +1255,17 @@ const styles = StyleSheet.create({
     stockValue: {
         fontSize: 20,
         fontWeight: '800',
-        color: '#222',
+        color: (darkMode ? '#FFFFFF' : '#222'),
     },
 
     stockLabel: {
         fontSize: 11,
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         marginTop: 2,
     },
 
     availabilityCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 16,
         padding: 16,
     },
@@ -1253,13 +1278,13 @@ const styles = StyleSheet.create({
 
     availabilityLabel: {
         fontSize: 14,
-        color: '#555',
+        color: (darkMode ? '#B8B8C7' : '#555'),
         fontWeight: '600',
     },
 
     availabilityValue: {
         fontSize: 14,
-        color: '#202020',
+        color: (darkMode ? '#FFFFFF' : '#202020'),
         fontWeight: '800',
     },
 
@@ -1279,12 +1304,12 @@ const styles = StyleSheet.create({
 
     progressText: {
         fontSize: 11,
-        color: '#888',
+        color: (darkMode ? '#B8B8C7' : '#888'),
         marginTop: 7,
     },
 
     infoCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 16,
         paddingHorizontal: 15,
     },
@@ -1294,14 +1319,14 @@ const styles = StyleSheet.create({
         alignItems: 'center',
         paddingVertical: 14,
         borderBottomWidth: 1,
-        borderBottomColor: '#F0F0F3',
+        borderBottomColor: (darkMode ? '#3A3A4A' : '#F0F0F3'),
     },
 
     infoIcon: {
         width: 38,
         height: 38,
         borderRadius: 11,
-        backgroundColor: '#F4F4F7',
+        backgroundColor: (darkMode ? '#15151F' : '#F4F4F7'),
         alignItems: 'center',
         justifyContent: 'center',
         marginRight: 11,
@@ -1313,13 +1338,13 @@ const styles = StyleSheet.create({
 
     infoLabel: {
         fontSize: 11,
-        color: '#888',
+        color: (darkMode ? '#B8B8C7' : '#888'),
         marginBottom: 3,
     },
 
     infoValue: {
         fontSize: 14,
-        color: '#252525',
+        color: (darkMode ? '#FFFFFF' : '#252525'),
         fontWeight: '600',
     },
 
@@ -1332,7 +1357,7 @@ const styles = StyleSheet.create({
         width: 38,
         height: 38,
         borderRadius: 11,
-        backgroundColor: '#F4F4F7',
+        backgroundColor: (darkMode ? '#15151F' : '#F4F4F7'),
         alignItems: 'center',
         justifyContent: 'center',
         marginRight: 11,
@@ -1345,11 +1370,11 @@ const styles = StyleSheet.create({
     descriptionText: {
         fontSize: 14,
         lineHeight: 20,
-        color: '#444',
+        color: (darkMode ? '#FFFFFF' : '#444'),
     },
 
     issueCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 16,
         padding: 15,
     },
@@ -1376,17 +1401,17 @@ const styles = StyleSheet.create({
     issueTitle: {
         fontSize: 14,
         fontWeight: '800',
-        color: '#333',
+        color: (darkMode ? '#FFFFFF' : '#333'),
     },
 
     issueText: {
         fontSize: 12,
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         marginTop: 2,
     },
 
     actionButton: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 16,
         padding: 14,
         flexDirection: 'row',
@@ -1410,19 +1435,19 @@ const styles = StyleSheet.create({
     actionTitle: {
         fontSize: 14,
         fontWeight: '800',
-        color: '#222',
+        color: (darkMode ? '#FFFFFF' : '#222'),
     },
 
     actionSubtitle: {
         fontSize: 11,
-        color: '#888',
+        color: (darkMode ? '#B8B8C7' : '#888'),
         marginTop: 3,
     },
 
     deleteButton: {
         height: 52,
         borderRadius: 15,
-        backgroundColor: '#FFF0F0',
+        backgroundColor: (darkMode ? '#3B2028' : '#FFF0F0'),
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'center',
@@ -1430,7 +1455,7 @@ const styles = StyleSheet.create({
     },
 
     deleteButtonText: {
-        color: '#D64545',
+        color: (darkMode ? '#FDA4AF' : '#D64545'),
         fontSize: 14,
         fontWeight: '800',
         marginLeft: 8,
@@ -1441,25 +1466,25 @@ const styles = StyleSheet.create({
         alignItems: 'center',
         justifyContent: 'center',
         padding: 30,
-        backgroundColor: '#F7F7FB',
+        backgroundColor: (darkMode ? '#101018' : '#F7F7FB'),
     },
 
     loadingText: {
         marginTop: 12,
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 14,
     },
 
     errorTitle: {
         fontSize: 18,
         fontWeight: '800',
-        color: '#222',
+        color: (darkMode ? '#FFFFFF' : '#222'),
         marginTop: 15,
     },
 
     errorText: {
         fontSize: 13,
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         textAlign: 'center',
         marginTop: 8,
         lineHeight: 19,

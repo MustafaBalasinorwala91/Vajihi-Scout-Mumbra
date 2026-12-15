@@ -1,5 +1,7 @@
 from io import BytesIO
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
+from decimal import Decimal
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 import json
 
 from openpyxl import Workbook
@@ -44,7 +46,7 @@ def safe_text(value):
     if value is None:
         return ""
 
-    value = str(value)
+    value = ILLEGAL_CHARACTERS_RE.sub("", str(value))
 
     if value.lstrip().startswith(("=", "+", "-", "@")):
         return "'" + value
@@ -56,6 +58,12 @@ def format_datetime(value):
     if not value:
         return ""
 
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return safe_text(value)
+
     if isinstance(value, datetime):
 
         if value.tzinfo is None:
@@ -64,6 +72,19 @@ def format_datetime(value):
         return value.astimezone(IST).strftime("%d-%m-%Y %I:%M:%S %p")
 
     return safe_text(value)
+
+
+def payment_date(value):
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    return value or ""
+
+
+def money_sum(values):
+    return float(round(sum((Decimal(str(v)) for v in values), Decimal(0)), 2))
 
 
 def append_safe_row(sheet, values):
@@ -109,8 +130,7 @@ def style_sheet(sheet, widths, freeze="A2"):
                 )
             )
 
-    if sheet.max_row > 1:
-        sheet.auto_filter.ref = sheet.dimensions
+    sheet.auto_filter.ref = sheet.dimensions
 
 
 def color_status(cell, status):
@@ -133,6 +153,13 @@ def generate_fees_excel(
     raw_records,
     exported_by,
 ):
+    members = list(members)
+    raw_records = list(raw_records)
+    expected_months = [f"{year:04d}-{m:02d}" for m in range(1, 13)]
+    for member in members:
+        months = [r["month"] for r in member["fees"]]
+        if sorted(months) != expected_months:
+            raise ValueError("Invalid annual fee month coverage; export stopped")
     workbook = Workbook()
 
     summary_sheet = workbook.active
@@ -146,14 +173,12 @@ def generate_fees_excel(
 
     generated_at = datetime.now(IST)
 
-    total_paid = round(sum(member["summary"]["total_paid"] for member in members), 2)
+    total_paid = money_sum(member["summary"]["total_paid"] for member in members)
 
-    total_pending = round(
-        sum(member["summary"]["total_pending"] for member in members), 2
-    )
+    total_pending = money_sum(member["summary"]["total_pending"] for member in members)
 
-    total_outstanding = round(
-        sum(member["summary"]["total_outstanding"] for member in members), 2
+    total_outstanding = money_sum(
+        member["summary"]["total_outstanding"] for member in members
     )
 
     total_amount = round(total_paid + total_pending, 2)
@@ -259,7 +284,8 @@ def generate_fees_excel(
 
         monthly_values = []
 
-        for record in member["fees"]:
+        ordered_fees = sorted(member["fees"], key=lambda r: r["month"])
+        for record in ordered_fees:
 
             status = record["status"]
             amount = record.get("amount") or 0
@@ -288,7 +314,7 @@ def generate_fees_excel(
             [
                 index,
                 member["name"],
-                member.get("its_no") or "",
+                str(member.get("its_no") or ""),
                 ("Former / Inactive" if member["is_former_member"] else "Active"),
                 *monthly_values,
                 summary["total_amount"],
@@ -307,7 +333,7 @@ def generate_fees_excel(
         monthly_sheet.row_dimensions[row_number].height = 45
 
         for month_index, record in enumerate(
-            member["fees"],
+            ordered_fees,
             start=5,
         ):
             color_status(
@@ -352,7 +378,9 @@ def generate_fees_excel(
 
     payment_index = 0
 
-    for record in raw_records:
+    for record in sorted(
+        raw_records, key=lambda r: (r["month"], r["user_id"], r["fee_id"])
+    ):
 
         if record.get("is_deleted", False):
             continue
@@ -369,10 +397,10 @@ def generate_fees_excel(
             [
                 payment_index,
                 member.get("name", "Unknown"),
-                member.get("its_no") or "",
+                str(member.get("its_no") or ""),
                 record["month"],
                 record["amount"],
-                record.get("paid_date") or "",
+                payment_date(record.get("paid_date")),
                 record.get("verified_by_name") or "",
                 format_datetime(record.get("verified_at")),
                 record["fee_id"],
@@ -385,6 +413,10 @@ def generate_fees_excel(
             row=payments_sheet.max_row,
             column=5,
         ).number_format = CURRENCY_FORMAT
+
+        payments_sheet.cell(row=payments_sheet.max_row, column=6).number_format = (
+            "dd-mm-yyyy"
+        )
 
     style_sheet(
         payments_sheet,
@@ -416,7 +448,9 @@ def generate_fees_excel(
 
     audit_index = 0
 
-    for record in raw_records:
+    for record in sorted(
+        raw_records, key=lambda r: (r["month"], r["user_id"], r["fee_id"])
+    ):
 
         member = member_lookup.get(record["user_id"], {})
 
@@ -429,7 +463,7 @@ def generate_fees_excel(
                 [
                     audit_index,
                     member.get("name", "Unknown"),
-                    member.get("its_no") or "",
+                    str(member.get("its_no") or ""),
                     record["month"],
                     audit.get("action") or "",
                     audit.get("reason") or "",

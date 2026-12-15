@@ -1,6 +1,9 @@
+import { useTheme, type AppTheme } from '../contexts/ThemeContext';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import api from '../services/api';
 import { wp, hp } from '../utils/responsive';
 import { rf } from '../utils/fonts';
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import {
     View,
@@ -14,10 +17,9 @@ import {
 } from 'react-native';
 
 import { Ionicons } from '@expo/vector-icons';
-import { useTheme } from '../contexts/ThemeContext';
 import { LinearGradient } from 'expo-linear-gradient';
 
-import { useRouter } from 'expo-router';
+import { useRouter, useFocusEffect } from 'expo-router';
 
 import PermissionModal from '../components/PermissionModal';
 
@@ -59,7 +61,9 @@ interface Member {
 
 export default function ManageMembersScreen() {
     const { user } = useAuth();
-    const { theme } = useTheme();
+    const { theme, darkMode } = useTheme();
+    const styles = makeStyles(theme, darkMode);
+    const insets = useSafeAreaInsets();
 
     const isAdmin =
         user?.role === 'admin';
@@ -71,8 +75,7 @@ export default function ManageMembersScreen() {
     const [positionTags, setPositionTags] =
         useState<PositionTag[]>([]);
 
-    const [filteredMembers, setFilteredMembers] =
-        useState<Member[]>([]);
+
 
     const [loading, setLoading] = useState(true);
 
@@ -83,116 +86,34 @@ export default function ManageMembersScreen() {
 
     const [permissionVisible, setPermissionVisible] = useState(false);
 
-    useEffect(() => {
-        loadMembers();
-        loadPositionTags();
-    }, []);
-
-    const loadMembers = async () => {
-
+    const [error, setError] = useState('');
+    const [refreshing, setRefreshing] = useState(false);
+    const loadMembers = useCallback(async (signal?: AbortSignal) => {
+        if (!user?.user_id) return;
+        setError('');
         try {
-
-            setLoading(true);
-
-            const BACKEND_URL =
-                process.env.EXPO_PUBLIC_BACKEND_URL;
-
-            const AsyncStorage =
-                require('@react-native-async-storage/async-storage').default;
-
-            const token =
-                await AsyncStorage.getItem('session_token');
-            if (!token) return;
-
-            const response = await fetch(
-                `${BACKEND_URL}/api/attendance/members`,
-                {
-                    headers: {
-                        Authorization: `Bearer ${token}`,
-                    },
-                }
-            );
-
-            const data = await response.json();
-            console.log(data);
-
-            const sortedMembers = data.sort(
-                (a: any, b: any) =>
-                    a.name.localeCompare(b.name)
-            );
-
-            setMembers(sortedMembers);
-
-            setFilteredMembers(sortedMembers);
-
-        } catch (error) {
-
-            console.log(
-                'LOAD MEMBERS ERROR:',
-                error
-            );
-
-        } finally {
-
-            setLoading(false);
-
-        }
-    };
-
-    const loadPositionTags = async () => {
-        try {
-            const BACKEND_URL =
-                process.env.EXPO_PUBLIC_BACKEND_URL;
-
-            const AsyncStorage =
-                require('@react-native-async-storage/async-storage').default;
-
-            const token =
-                await AsyncStorage.getItem('session_token');
-
-            if (!token) return;
-
-            const response = await fetch(
-                `${BACKEND_URL}/api/tags`,
-                {
-                    headers: {
-                        Authorization: `Bearer ${token}`,
-                    },
-                }
-            );
-
-            if (!response.ok) {
-                console.log(
-                    'LOAD POSITION TAGS ERROR:',
-                    response.status
-                );
-                return;
-            }
-
-            const data = await response.json();
-
-            setPositionTags(data);
-        } catch (error) {
-            console.log(
-                'LOAD POSITION TAGS ERROR:',
-                error
-            );
-        }
-    };
-
-    const handleSearch = (text: string) => {
-        setSearch(text);
-
-        const filtered = members.filter((member) =>
-            member.name.toLowerCase().includes(text.toLowerCase())
-        );
-
-        setFilteredMembers(filtered);
-    };
+            const [membersRes, tagsRes] = await Promise.all([
+                api.get('/attendance/members', { signal }), api.get('/tags', { signal }),
+            ]);
+            if (signal?.aborted) return;
+            if (!Array.isArray(membersRes.data) || !Array.isArray(tagsRes.data)) throw new Error('Invalid response');
+            setMembers(membersRes.data.filter((m: Member) => m.role !== 'admin').sort((a: Member, b: Member) => a.name.localeCompare(b.name)));
+            setPositionTags(tagsRes.data);
+        } catch { if (!signal?.aborted) setError('Unable to load members. Pull down to retry.'); }
+        finally { if (!signal?.aborted) { setLoading(false); setRefreshing(false); } }
+    }, [user?.user_id]);
+    useFocusEffect(useCallback(() => {
+        const controller = new AbortController();
+        void loadMembers(controller.signal);
+        return () => controller.abort();
+    }, [loadMembers]));
+    const filteredMembers = members.filter(m => m.name.toLowerCase().includes(search.trim().toLowerCase()));
+    const handleSearch = setSearch;
 
     const openPermissions = (
         member: Member
     ) => {
+        if (!isAdmin) return;
         setSelectedMember(member);
 
         setPermissionVisible(true);
@@ -255,7 +176,7 @@ export default function ManageMembersScreen() {
 
                     <Text
                         style={styles.memberDetails}
-                        numberOfLines={1}
+                        numberOfLines={2}
                     >
                         {`${item.role?.charAt(0).toUpperCase()}${item.role?.slice(1) || ''} • ${item.instrument || 'None'}`}
                     </Text>
@@ -313,12 +234,12 @@ export default function ManageMembersScreen() {
     return (
         <View style={[
             styles.container,
-            { backgroundColor: theme.background },
+            { backgroundColor: theme.background, paddingBottom: insets.bottom },
         ]}>
 
             <LinearGradient
                 colors={['#2D1B69', '#6C4EFF']}
-                style={styles.header}
+                style={[styles.header, { paddingTop: insets.top + 16 }]}
             >
                 <TouchableOpacity
                     style={styles.backButton}
@@ -331,7 +252,7 @@ export default function ManageMembersScreen() {
                     />
                 </TouchableOpacity>
 
-                <View>
+                <View style={{ flex: 1 }}>
                     <Text style={styles.headerTitle}>
                         Manage Members
                     </Text>
@@ -346,45 +267,48 @@ export default function ManageMembersScreen() {
                 <Ionicons
                     name="search"
                     size={24}
-                    color="#777"
+                    color={theme.subtitle}
                 />
 
                 <TextInput
                     placeholder="Search members..."
-                    placeholderTextColor="#999"
+                    placeholderTextColor={theme.placeholder}
                     style={styles.searchInput}
                     value={search}
                     onChangeText={handleSearch}
                 />
             </View>
 
+            {error && members.length > 0 && <Text style={{ color: theme.danger, textAlign: "center" }}>{error}</Text>}
             <FlatList
                 data={filteredMembers}
                 keyExtractor={(item) => item.user_id}
                 renderItem={renderMember}
                 showsVerticalScrollIndicator={false}
                 initialNumToRender={10}
-                removeClippedSubviews={true}
+                refreshing={refreshing}
+                onRefresh={() => { setRefreshing(true); void loadMembers(); }}
+                ListEmptyComponent={<Text style={{ color: theme.subtitle, textAlign: "center" }}>{error || "No members found"}</Text>}
                 contentContainerStyle={{
-                    paddingBottom: 120,
+                    paddingBottom: Math.max(24, insets.bottom + 16),
                 }}
             />
 
             <PermissionModal
-                visible={permissionVisible}
+                visible={permissionVisible && isAdmin}
                 user={selectedMember}
                 onClose={() => setPermissionVisible(false)}
-                onSave={loadMembers}
+                onSave={() => { void loadMembers(); }}
             />
 
         </View>
     );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (theme: AppTheme, darkMode: boolean) => StyleSheet.create({
     container: {
         flex: 1,
-        backgroundColor: '#F5F5F5',
+        backgroundColor: theme.background,
     },
 
     loaderContainer: {
@@ -429,7 +353,7 @@ const styles = StyleSheet.create({
         height: hp(7),
         margin: wp(6),
         paddingHorizontal: wp(5),
-        backgroundColor: '#fff',
+        backgroundColor: theme.card,
         borderRadius: 24,
         flexDirection: 'row',
         alignItems: 'center',
@@ -439,13 +363,13 @@ const styles = StyleSheet.create({
         flex: 1,
         marginLeft: 14,
         fontSize: 16,
-        color: '#000',
+        color: theme.title,
     },
 
     memberCard: {
-        backgroundColor: '#fff',
+        backgroundColor: theme.card,
         marginHorizontal: wp(5),
-        padding: wp(5),
+        padding: 12,
         borderRadius: wp(7),
         marginBottom: 18,
         flexDirection: 'row',
@@ -453,13 +377,13 @@ const styles = StyleSheet.create({
         alignItems: 'center',
 
         shadowColor: '#000',
-        shadowOpacity: 0.05,
+        shadowOpacity: darkMode ? 0 : 0.05,
         shadowRadius: 6,
         shadowOffset: {
             width: 0,
             height: 3,
         },
-        elevation: 2,
+        elevation: darkMode ? 0 : 2,
     },
 
     leftSection: {
@@ -469,37 +393,38 @@ const styles = StyleSheet.create({
     },
 
     avatar: {
-        width: wp(18),
-        height: wp(18),
-        borderRadius: wp(9),
+        width: 52,
+        height: 52,
+        borderRadius: 26,
         borderWidth: 2,
-        borderColor: '#F3F0FF',
+        borderColor: theme.border,
     },
 
     avatarPlaceholder: {
-        width: 78,
-        height: 78,
-        borderRadius: 39,
-        backgroundColor: '#EEE7FF',
+        width: 52,
+        height: 52,
+        borderRadius: 26,
+        backgroundColor: theme.iconBackground,
         justifyContent: 'center',
         alignItems: 'center',
     },
 
     memberInfo: {
-        marginLeft: 14,
+        marginLeft: 10,
         flex: 1,
+        minWidth: 0,
     },
 
     memberName: {
         fontSize: rf(15),
         fontWeight: '700',
-        color: '#111',
+        color: theme.title,
     },
 
     memberDetails: {
         marginTop: 4,
         fontSize: rf(12),
-        color: '#666',
+        color: theme.subtitle,
     },
 
     positionBadge: {
@@ -517,12 +442,12 @@ const styles = StyleSheet.create({
     },
     actions: {
         flexDirection: 'row',
-        marginLeft: 10,
+        marginLeft: 6,
     },
 
     profileButton: {
-        width: wp(13),
-        height: wp(13),
+        width: 44,
+        height: 44,
         borderRadius: wp(3.5),
         backgroundColor: '#4CAF50',
         justifyContent: 'center',
@@ -530,10 +455,10 @@ const styles = StyleSheet.create({
     },
 
     settingsButton: {
-        width: wp(13),
-        height: wp(13),
+        width: 44,
+        height: 44,
         borderRadius: wp(3.5),
-        marginRight: 10,
+        marginRight: 6,
         backgroundColor: '#6C4EFF',
         justifyContent: 'center',
         alignItems: 'center',

@@ -1,8 +1,12 @@
+import { StatusBar } from 'expo-status-bar';
+import { useIsFocused } from '@react-navigation/native';
+import { useTheme } from '../contexts/ThemeContext';
 import React, {
     useCallback,
     useEffect,
     useMemo,
     useState,
+    useRef,
 } from 'react';
 
 import {
@@ -14,7 +18,6 @@ import {
     TextInput,
     ActivityIndicator,
     RefreshControl,
-    Alert,
     Image,
 } from 'react-native';
 
@@ -72,6 +75,11 @@ type FilterType =
     | 'returned';
 
 export default function UniformAssignmentsScreen() {
+    const themeFocused = useIsFocused();
+
+    const { darkMode } = useTheme();
+    const styles = makeStyles(darkMode);
+
     const router = useRouter();
 
     const params = useLocalSearchParams<{
@@ -113,8 +121,11 @@ export default function UniformAssignmentsScreen() {
     const [filter, setFilter] =
         useState<FilterType>('all');
 
+    const requestSequence = useRef(0);
     const loadAssignments = useCallback(
         async () => {
+            if (!hasUniformPermission) return;
+            const sequence = ++requestSequence.current;
             try {
                 setError('');
 
@@ -160,12 +171,16 @@ export default function UniformAssignmentsScreen() {
                 const data =
                     await response.json();
 
+                if (sequence !== requestSequence.current) return;
+                if (!Array.isArray(data)) throw new Error('Invalid assignment response.');
                 setAssignments(
                     Array.isArray(data)
                         ? data
                         : []
                 );
             } catch (err: any) {
+                if (sequence !== requestSequence.current) return;
+                setAssignments([]);
                 console.log(
                     'Uniform assignments error:',
                     err
@@ -176,11 +191,13 @@ export default function UniformAssignmentsScreen() {
                     'Unable to load assignments.'
                 );
             } finally {
-                setLoading(false);
-                setRefreshing(false);
+                if (sequence === requestSequence.current) {
+                    setLoading(false);
+                    setRefreshing(false);
+                }
             }
         },
-        []
+        [hasUniformPermission]
     );
 
     useEffect(() => {
@@ -190,6 +207,7 @@ export default function UniformAssignmentsScreen() {
         }
 
         loadAssignments();
+        return () => { requestSequence.current += 1; };
     }, [
         hasUniformPermission,
         loadAssignments,
@@ -345,31 +363,31 @@ export default function UniformAssignmentsScreen() {
 
         if (normalized === 'returned') {
             return {
-                background: '#F0F0F0',
-                color: '#777',
+                background: (darkMode ? '#15151F' : '#F0F0F0'),
+                color: (darkMode ? '#B8B8C7' : '#777'),
                 label: 'RETURNED',
             };
         }
 
         if (normalized === 'partial') {
             return {
-                background: '#FFF4E2',
-                color: '#C27A00',
+                background: (darkMode ? '#3B2D16' : '#FFF4E2'),
+                color: (darkMode ? '#FCD34D' : '#C27A00'),
                 label: 'PARTIAL',
             };
         }
 
         if (normalized === 'pending') {
             return {
-                background: '#FFF4E2',
-                color: '#C27A00',
+                background: (darkMode ? '#3B2D16' : '#FFF4E2'),
+                color: (darkMode ? '#FCD34D' : '#C27A00'),
                 label: 'PENDING',
             };
         }
 
         return {
-            background: '#E8FFF0',
-            color: '#22B866',
+            background: (darkMode ? '#16382B' : '#E8FFF0'),
+            color: (darkMode ? '#86EFAC' : '#22B866'),
             label:
                 normalized
                     ? normalized
@@ -389,10 +407,11 @@ export default function UniformAssignmentsScreen() {
                     styles.centerContainer
                 }
             >
+                {themeFocused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <Ionicons
                     name="lock-closed-outline"
                     size={54}
-                    color="#6C4DFF"
+                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                 />
 
                 <Text
@@ -437,6 +456,7 @@ export default function UniformAssignmentsScreen() {
                     styles.centerContainer
                 }
             >
+                {themeFocused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <View
                     style={
                         styles.loadingIcon
@@ -445,13 +465,13 @@ export default function UniformAssignmentsScreen() {
                     <Ionicons
                         name="people-outline"
                         size={35}
-                        color="#6C4DFF"
+                        color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                     />
                 </View>
 
                 <ActivityIndicator
                     size="small"
-                    color="#6C4DFF"
+                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                     style={{
                         marginTop: 18,
                     }}
@@ -475,13 +495,14 @@ export default function UniformAssignmentsScreen() {
                     styles.centerContainer
                 }
             >
+                {themeFocused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <View
                     style={styles.errorIcon}
                 >
                     <Ionicons
                         name="alert-circle-outline"
                         size={40}
-                        color="#FF4D4F"
+                        color={(darkMode ? '#FDA4AF' : "#FF4D4F")}
                     />
                 </View>
 
@@ -522,6 +543,7 @@ export default function UniformAssignmentsScreen() {
 
     return (
         <View style={styles.container}>
+            {themeFocused && <StatusBar style="light" />}
             <ScrollView
                 showsVerticalScrollIndicator={
                     false
@@ -537,7 +559,7 @@ export default function UniformAssignmentsScreen() {
                         colors={[
                             '#5B3DF5',
                         ]}
-                        tintColor="#5B3DF5"
+                        tintColor={(darkMode ? '#B5A8FF' : "#5B3DF5")}
                     />
                 }
                 contentContainerStyle={
@@ -635,7 +657,7 @@ export default function UniformAssignmentsScreen() {
                             <Ionicons
                                 name="people-outline"
                                 size={26}
-                                color="#6C4DFF"
+                                color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                             />
                         </View>
 
@@ -684,7 +706,7 @@ export default function UniformAssignmentsScreen() {
                         <Ionicons
                             name="search-outline"
                             size={20}
-                            color="#888"
+                            color={(darkMode ? '#B8B8C7' : "#888")}
                         />
 
                         <TextInput
@@ -693,7 +715,7 @@ export default function UniformAssignmentsScreen() {
                                 setSearch
                             }
                             placeholder="Search member or assignment..."
-                            placeholderTextColor="#999"
+                            placeholderTextColor={(darkMode ? '#A5A5B8' : "#999")}
                             style={
                                 styles.searchInput
                             }
@@ -711,7 +733,7 @@ export default function UniformAssignmentsScreen() {
                                     <Ionicons
                                         name="close-circle"
                                         size={21}
-                                        color="#999"
+                                        color={(darkMode ? '#B8B8C7' : "#999")}
                                     />
                                 </TouchableOpacity>
                             )}
@@ -864,7 +886,7 @@ export default function UniformAssignmentsScreen() {
                                 <Ionicons
                                     name="people-outline"
                                     size={35}
-                                    color="#8A75E8"
+                                    color={(darkMode ? '#B5A8FF' : "#8A75E8")}
                                 />
                             </View>
 
@@ -943,7 +965,7 @@ export default function UniformAssignmentsScreen() {
                                                     <Ionicons
                                                         name="person"
                                                         size={21}
-                                                        color="#6C4DFF"
+                                                        color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                                     />
                                                 </View>
                                             )}
@@ -1014,7 +1036,7 @@ export default function UniformAssignmentsScreen() {
                                                 <Ionicons
                                                     name="calendar-outline"
                                                     size={16}
-                                                    color="#6C4DFF"
+                                                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                                 />
 
                                                 <Text
@@ -1035,7 +1057,7 @@ export default function UniformAssignmentsScreen() {
                                                 <Ionicons
                                                     name="shirt-outline"
                                                     size={16}
-                                                    color="#6C4DFF"
+                                                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                                 />
 
                                                 <Text
@@ -1070,8 +1092,8 @@ export default function UniformAssignmentsScreen() {
                                                     color={
                                                         assignment.payment_status ===
                                                             'paid'
-                                                            ? '#22B866'
-                                                            : '#F59E0B'
+                                                            ? (darkMode ? '#86EFAC' : '#22B866')
+                                                            : (darkMode ? '#FCD34D' : '#F59E0B')
                                                     }
                                                 />
 
@@ -1082,7 +1104,7 @@ export default function UniformAssignmentsScreen() {
                                                             color:
                                                                 assignment.payment_status ===
                                                                     'paid'
-                                                                    ? '#22B866'
+                                                                    ? (darkMode ? '#86EFAC' : '#22B866')
                                                                     : '#A46A00',
                                                         },
                                                     ]}
@@ -1109,7 +1131,7 @@ export default function UniformAssignmentsScreen() {
                                             <Ionicons
                                                 name="chevron-forward"
                                                 size={19}
-                                                color="#777"
+                                                color={(darkMode ? '#B8B8C7' : "#777")}
                                             />
                                         </View>
                                     </TouchableOpacity>
@@ -1129,10 +1151,10 @@ export default function UniformAssignmentsScreen() {
     );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (darkMode: boolean) => StyleSheet.create({
     container: {
         flex: 1,
-        backgroundColor: '#F6F4FF',
+        backgroundColor: (darkMode ? '#101018' : '#F6F4FF'),
     },
 
     scrollContent: {
@@ -1184,50 +1206,50 @@ const styles = StyleSheet.create({
     },
 
     summaryCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 21,
         padding: 15,
         flexDirection: 'row',
         alignItems: 'center',
-        elevation: 2,
+        elevation: darkMode ? 0 : 2,
     },
 
     summaryIcon: {
         width: 52,
         height: 52,
         borderRadius: 17,
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         justifyContent: 'center',
         alignItems: 'center',
         marginRight: 13,
     },
 
     summaryTitle: {
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         fontSize: 18,
         fontWeight: '800',
     },
 
     summarySubtitle: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 11.5,
         marginTop: 4,
     },
 
     searchContainer: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 17,
         minHeight: 54,
         paddingHorizontal: 14,
         flexDirection: 'row',
         alignItems: 'center',
-        elevation: 2,
+        elevation: darkMode ? 0 : 2,
     },
 
     searchInput: {
         flex: 1,
         marginLeft: 9,
-        color: '#222',
+        color: (darkMode ? '#FFFFFF' : '#222'),
         fontSize: 14,
         paddingVertical: 13,
     },
@@ -1245,11 +1267,11 @@ const styles = StyleSheet.create({
         borderRadius: 13,
         paddingHorizontal: 13,
         paddingVertical: 9,
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         flexDirection: 'row',
         alignItems: 'center',
         borderWidth: 1,
-        borderColor: '#E5E2EC',
+        borderColor: (darkMode ? '#3A3A4A' : '#E5E2EC'),
     },
 
     filterChipActive: {
@@ -1258,7 +1280,7 @@ const styles = StyleSheet.create({
     },
 
     filterChipText: {
-        color: '#666',
+        color: (darkMode ? '#B8B8C7' : '#666'),
         fontSize: 11.5,
         fontWeight: '700',
     },
@@ -1272,7 +1294,7 @@ const styles = StyleSheet.create({
         minWidth: 20,
         height: 20,
         borderRadius: 10,
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         justifyContent: 'center',
         alignItems: 'center',
     },
@@ -1282,7 +1304,7 @@ const styles = StyleSheet.create({
     },
 
     filterCountText: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 9,
         fontWeight: '800',
     },
@@ -1296,23 +1318,23 @@ const styles = StyleSheet.create({
     },
 
     sectionTitle: {
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         fontSize: 20,
         fontWeight: '800',
     },
 
     sectionSubtitle: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 12,
         marginTop: 3,
     },
 
     assignmentCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 21,
         padding: 15,
         marginTop: 11,
-        elevation: 2,
+        elevation: darkMode ? 0 : 2,
     },
 
     assignmentTop: {
@@ -1324,7 +1346,7 @@ const styles = StyleSheet.create({
         width: 47,
         height: 47,
         borderRadius: 15,
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         justifyContent: 'center',
         alignItems: 'center',
         marginRight: 11,
@@ -1338,13 +1360,13 @@ const styles = StyleSheet.create({
     },
 
     memberName: {
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         fontSize: 15,
         fontWeight: '800',
     },
 
     memberMeta: {
-        color: '#888',
+        color: (darkMode ? '#B8B8C7' : '#888'),
         fontSize: 10.5,
         marginTop: 3,
     },
@@ -1365,7 +1387,7 @@ const styles = StyleSheet.create({
         marginTop: 14,
         paddingTop: 11,
         borderTopWidth: 1,
-        borderTopColor: '#F0EEF5',
+        borderTopColor: (darkMode ? '#3A3A4A' : '#F0EEF5'),
         gap: 8,
     },
 
@@ -1375,7 +1397,7 @@ const styles = StyleSheet.create({
     },
 
     infoText: {
-        color: '#666',
+        color: (darkMode ? '#B8B8C7' : '#666'),
         fontSize: 11.5,
         marginLeft: 7,
         textTransform: 'capitalize',
@@ -1385,20 +1407,20 @@ const styles = StyleSheet.create({
         marginTop: 12,
         paddingTop: 11,
         borderTopWidth: 1,
-        borderTopColor: '#F0EEF5',
+        borderTopColor: (darkMode ? '#3A3A4A' : '#F0EEF5'),
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'space-between',
     },
 
     viewDetails: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 11.5,
         fontWeight: '700',
     },
 
     emptyCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 21,
         paddingVertical: 38,
         paddingHorizontal: 25,
@@ -1410,20 +1432,20 @@ const styles = StyleSheet.create({
         width: 72,
         height: 72,
         borderRadius: 23,
-        backgroundColor: '#EEE9FF',
+        backgroundColor: (darkMode ? '#292440' : '#EEE9FF'),
         justifyContent: 'center',
         alignItems: 'center',
     },
 
     emptyTitle: {
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         fontSize: 17,
         fontWeight: '800',
         marginTop: 12,
     },
 
     emptyText: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 12,
         textAlign: 'center',
         lineHeight: 18,
@@ -1432,7 +1454,7 @@ const styles = StyleSheet.create({
 
     centerContainer: {
         flex: 1,
-        backgroundColor: '#F6F4FF',
+        backgroundColor: (darkMode ? '#101018' : '#F6F4FF'),
         justifyContent: 'center',
         alignItems: 'center',
         paddingHorizontal: 30,
@@ -1442,14 +1464,14 @@ const styles = StyleSheet.create({
         width: 78,
         height: 78,
         borderRadius: 25,
-        backgroundColor: '#EEE7FF',
+        backgroundColor: (darkMode ? '#292440' : '#EEE7FF'),
         justifyContent: 'center',
         alignItems: 'center',
     },
 
     loadingText: {
         marginTop: 12,
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 15,
         fontWeight: '600',
     },
@@ -1458,7 +1480,7 @@ const styles = StyleSheet.create({
         width: 78,
         height: 78,
         borderRadius: 25,
-        backgroundColor: '#FFEAEA',
+        backgroundColor: (darkMode ? '#3B2028' : '#FFEAEA'),
         justifyContent: 'center',
         alignItems: 'center',
     },
@@ -1467,14 +1489,14 @@ const styles = StyleSheet.create({
         marginTop: 17,
         fontSize: 21,
         fontWeight: '800',
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         textAlign: 'center',
     },
 
     errorMessage: {
         marginTop: 8,
         fontSize: 13,
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         textAlign: 'center',
         lineHeight: 19,
     },
@@ -1500,7 +1522,7 @@ const styles = StyleSheet.create({
     },
 
     backButtonText: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontWeight: '700',
         fontSize: 14,
     },

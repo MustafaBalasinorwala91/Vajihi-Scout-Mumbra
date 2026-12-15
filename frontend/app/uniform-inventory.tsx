@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useTheme } from '../contexts/ThemeContext';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
     View,
@@ -16,6 +17,9 @@ import {
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
+import { useIsFocused } from '@react-navigation/native';
+import { StatusBar } from 'expo-status-bar';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import NotificationBell from '../components/common/NotificationBell';
@@ -61,7 +65,14 @@ type UniformCatalog = {
 };
 
 export default function UniformInventoryScreen() {
+    const { darkMode } = useTheme();
+    const styles = makeStyles(darkMode);
+
     const router = useRouter();
+    const focused = useIsFocused();
+    const insets = useSafeAreaInsets();
+    const savingLock = useRef(false);
+    const loadSequence = useRef(0);
 
     const params = useLocalSearchParams<{
         catalog_id?: string | string[];
@@ -120,6 +131,8 @@ export default function UniformInventoryScreen() {
     };
 
     const loadData = useCallback(async () => {
+        if (!hasUniformPermission) return;
+        const sequence = ++loadSequence.current;
         try {
             const baseUrl = BACKEND_URL;
 
@@ -155,9 +168,8 @@ export default function UniformInventoryScreen() {
 
             const inventoryData = await inventoryResponse.json();
 
-            const inventoryArray = Array.isArray(inventoryData)
-                ? inventoryData
-                : [];
+            if (!Array.isArray(inventoryData)) throw new Error("Invalid inventory response.");
+            const inventoryArray = inventoryData;
 
             const filteredInventory = catalogId
                 ? inventoryArray.filter(
@@ -166,7 +178,7 @@ export default function UniformInventoryScreen() {
                 )
                 : inventoryArray;
 
-            setInventory(filteredInventory);
+            if (sequence !== loadSequence.current) return;
 
             if (catalogResponse) {
                 if (!catalogResponse.ok) {
@@ -176,10 +188,14 @@ export default function UniformInventoryScreen() {
                 }
 
                 const catalogData = await catalogResponse.json();
+                if (sequence !== loadSequence.current) return;
                 setCatalog(catalogData);
             }
+            setInventory(filteredInventory);
         } catch (error: any) {
-            console.log('Uniform inventory load error:', error);
+            if (sequence !== loadSequence.current) return;
+            setInventory([]);
+            setCatalog(null);
 
             Alert.alert(
                 'Unable to Load',
@@ -187,14 +203,20 @@ export default function UniformInventoryScreen() {
                 'Failed to load uniform inventory.'
             );
         } finally {
-            setLoading(false);
-            setRefreshing(false);
+            if (sequence === loadSequence.current) {
+                setLoading(false);
+                setRefreshing(false);
+            }
         }
-    }, [catalogId]);
+    }, [catalogId, hasUniformPermission]);
 
     useEffect(() => {
-        loadData();
-    }, [loadData]);
+        if (focused) {
+            setLoading(true);
+            void loadData();
+        }
+        return () => { loadSequence.current += 1; };
+    }, [focused, loadData]);
 
     const onRefresh = async () => {
         setRefreshing(true);
@@ -256,7 +278,7 @@ export default function UniformInventoryScreen() {
         const total = Number(totalQuantity);
         const minimum = Number(minimumStock);
 
-        if (!Number.isInteger(total) || total < 0) {
+        if (!/^\d+$/.test(totalQuantity.trim()) || !Number.isSafeInteger(total) || total < 0) {
             Alert.alert(
                 'Invalid Quantity',
                 'Enter a valid whole-number total quantity.'
@@ -264,7 +286,7 @@ export default function UniformInventoryScreen() {
             return;
         }
 
-        if (!Number.isInteger(minimum) || minimum < 0) {
+        if (!/^\d+$/.test(minimumStock.trim()) || !Number.isSafeInteger(minimum) || minimum < 0) {
             Alert.alert(
                 'Invalid Minimum Stock',
                 'Enter a valid whole-number minimum stock value.'
@@ -285,7 +307,12 @@ export default function UniformInventoryScreen() {
             return;
         }
 
+        if (savingLock.current) return;
+
+        savingLock.current = true;
+
         try {
+
             setSaving(true);
 
             if (!BACKEND_URL) {
@@ -303,7 +330,7 @@ export default function UniformInventoryScreen() {
                     body: JSON.stringify({
                         total_quantity: total,
                         minimum_stock: minimum,
-                        notes: notes.trim() || null,
+                        notes: notes.trim(),
                     }),
                 }
             );
@@ -345,11 +372,17 @@ export default function UniformInventoryScreen() {
                 'Unable to update inventory.'
             );
         } finally {
+            savingLock.current = false;
             setSaving(false);
         }
     };
 
     const deleteStock = async (item: InventoryItem) => {
+        if (!isAdmin || savingLock.current) return;
+        if (item.assigned_quantity > 0 || item.repair_quantity > 0) {
+            Alert.alert("Cannot Delete", "Stock is assigned or under repair.");
+            return;
+        }
         Alert.alert(
             'Delete Stock Record',
             `Delete ${item.component_name || 'component'} - Size ${item.size}? This cannot be undone.`,
@@ -359,6 +392,8 @@ export default function UniformInventoryScreen() {
                     text: 'Delete',
                     style: 'destructive',
                     onPress: async () => {
+                        if (savingLock.current) return;
+                        savingLock.current = true;
                         try {
                             setSaving(true);
 
@@ -385,6 +420,7 @@ export default function UniformInventoryScreen() {
                         } catch (error: any) {
                             Alert.alert('Delete Failed', error?.message || 'Unable to delete stock record.');
                         } finally {
+                            savingLock.current = false;
                             setSaving(false);
                         }
                     },
@@ -454,7 +490,7 @@ export default function UniformInventoryScreen() {
             return;
         }
 
-        if (!newSize) {
+        if (!newSize || !availableSizes.includes(newSize)) {
             Alert.alert(
                 'Size Required',
                 'Please select a size.'
@@ -462,10 +498,14 @@ export default function UniformInventoryScreen() {
             return;
         }
 
+        if (inventory.some(item => item.catalog_id === catalogId && item.component_id === newComponentId && item.size === newSize)) {
+            Alert.alert("Stock Already Exists", "Edit the existing stock record instead.");
+            return;
+        }
         const quantity = Number(newTotalQuantity);
         const minimum = Number(newMinimumStock);
 
-        if (!Number.isInteger(quantity) || quantity < 0) {
+        if (!/^\d+$/.test(newTotalQuantity.trim()) || !Number.isSafeInteger(quantity) || quantity < 0) {
             Alert.alert(
                 'Invalid Quantity',
                 'Enter a valid whole-number initial quantity.'
@@ -473,7 +513,7 @@ export default function UniformInventoryScreen() {
             return;
         }
 
-        if (!Number.isInteger(minimum) || minimum < 0) {
+        if (!/^\d+$/.test(newMinimumStock.trim()) || !Number.isSafeInteger(minimum) || minimum < 0) {
             Alert.alert(
                 'Invalid Minimum Stock',
                 'Enter a valid whole-number minimum stock.'
@@ -481,7 +521,12 @@ export default function UniformInventoryScreen() {
             return;
         }
 
+        if (savingLock.current) return;
+
+        savingLock.current = true;
+
         try {
+
             setSaving(true);
 
             if (!BACKEND_URL) {
@@ -503,7 +548,7 @@ export default function UniformInventoryScreen() {
                         total_quantity: quantity,
                         // Required by the current backend contract.
                         purchase_price: 0,
-                        purchase_date: new Date()
+                        purchase_date: new Date(Date.now() + 330 * 60 * 1000)
                             .toISOString()
                             .split('T')[0],
                         notes: newNotes.trim() || null,
@@ -549,6 +594,7 @@ export default function UniformInventoryScreen() {
                 'Failed to add initial stock.'
             );
         } finally {
+            savingLock.current = false;
             setSaving(false);
         }
     };
@@ -556,11 +602,12 @@ export default function UniformInventoryScreen() {
     if (!hasUniformPermission) {
         return (
             <View style={styles.centerContainer}>
+                {focused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <View style={styles.permissionIcon}>
                     <Ionicons
                         name="lock-closed-outline"
                         size={40}
-                        color="#6C4DFF"
+                        color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                     />
                 </View>
 
@@ -588,9 +635,10 @@ export default function UniformInventoryScreen() {
     if (loading) {
         return (
             <View style={styles.centerContainer}>
+                {focused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <ActivityIndicator
                     size="large"
-                    color="#6C4DFF"
+                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                 />
 
                 <Text style={styles.loadingText}>
@@ -602,6 +650,8 @@ export default function UniformInventoryScreen() {
 
     return (
         <View style={styles.container}>
+            {focused && <StatusBar style="light" />}
+            <View style={{ height: insets.top, backgroundColor: "#2B145A" }} />
             <ScrollView
                 showsVerticalScrollIndicator={false}
                 refreshControl={
@@ -609,7 +659,7 @@ export default function UniformInventoryScreen() {
                         refreshing={refreshing}
                         onRefresh={onRefresh}
                         colors={['#6C4DFF']}
-                        tintColor="#6C4DFF"
+                        tintColor={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                     />
                 }
                 contentContainerStyle={
@@ -622,7 +672,7 @@ export default function UniformInventoryScreen() {
                     colors={['#2B145A', '#5B3DF5']}
                     start={{ x: 0, y: 0 }}
                     end={{ x: 1, y: 1 }}
-                    style={styles.header}
+                    style={[styles.header, { paddingTop: Math.max(16, 64 - insets.top) }]}
                 >
                     <View style={styles.headerTop}>
                         <TouchableOpacity
@@ -667,7 +717,7 @@ export default function UniformInventoryScreen() {
                             <Ionicons
                                 name="shirt-outline"
                                 size={28}
-                                color="#6C4DFF"
+                                color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                             />
                         </View>
 
@@ -717,21 +767,21 @@ export default function UniformInventoryScreen() {
                                 styles.summaryCard,
                                 {
                                     backgroundColor:
-                                        '#EEE7FF',
+                                        (darkMode ? '#292440' : '#EEE7FF'),
                                 },
                             ]}
                         >
                             <Ionicons
                                 name="cube-outline"
                                 size={22}
-                                color="#6C4DFF"
+                                color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                             />
 
                             <Text
                                 style={[
                                     styles.summaryValue,
                                     {
-                                        color: '#6C4DFF',
+                                        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
                                     },
                                 ]}
                             >
@@ -757,21 +807,21 @@ export default function UniformInventoryScreen() {
                                 styles.summaryCard,
                                 {
                                     backgroundColor:
-                                        '#E8FFF0',
+                                        (darkMode ? '#16382B' : '#E8FFF0'),
                                 },
                             ]}
                         >
                             <Ionicons
                                 name="checkmark-circle-outline"
                                 size={22}
-                                color="#22B866"
+                                color={(darkMode ? '#86EFAC' : "#22B866")}
                             />
 
                             <Text
                                 style={[
                                     styles.summaryValue,
                                     {
-                                        color: '#22B866',
+                                        color: (darkMode ? '#86EFAC' : '#22B866'),
                                     },
                                 ]}
                             >
@@ -798,21 +848,21 @@ export default function UniformInventoryScreen() {
                                 styles.summaryCard,
                                 {
                                     backgroundColor:
-                                        '#EAF3FF',
+                                        (darkMode ? '#1C304C' : '#EAF3FF'),
                                 },
                             ]}
                         >
                             <Ionicons
                                 name="person-outline"
                                 size={22}
-                                color="#2878D8"
+                                color={(darkMode ? '#93C5FD' : "#2878D8")}
                             />
 
                             <Text
                                 style={[
                                     styles.summaryValue,
                                     {
-                                        color: '#2878D8',
+                                        color: (darkMode ? '#93C5FD' : '#2878D8'),
                                     },
                                 ]}
                             >
@@ -839,21 +889,21 @@ export default function UniformInventoryScreen() {
                                 styles.summaryCard,
                                 {
                                     backgroundColor:
-                                        '#FFF4E2',
+                                        (darkMode ? '#3B2D16' : '#FFF4E2'),
                                 },
                             ]}
                         >
                             <Ionicons
                                 name="construct-outline"
                                 size={22}
-                                color="#C27A00"
+                                color={(darkMode ? '#FCD34D' : "#C27A00")}
                             />
 
                             <Text
                                 style={[
                                     styles.summaryValue,
                                     {
-                                        color: '#C27A00',
+                                        color: (darkMode ? '#FCD34D' : '#C27A00'),
                                     },
                                 ]}
                             >
@@ -1108,7 +1158,7 @@ export default function UniformInventoryScreen() {
                                                                     styles.stockStatValue,
                                                                     {
                                                                         color:
-                                                                            '#22B866',
+                                                                            (darkMode ? '#86EFAC' : '#22B866'),
                                                                     },
                                                                 ]}
                                                             >
@@ -1136,7 +1186,7 @@ export default function UniformInventoryScreen() {
                                                                     styles.stockStatValue,
                                                                     {
                                                                         color:
-                                                                            '#2878D8',
+                                                                            (darkMode ? '#93C5FD' : '#2878D8'),
                                                                     },
                                                                 ]}
                                                             >
@@ -1164,7 +1214,7 @@ export default function UniformInventoryScreen() {
                                                                     styles.stockStatValue,
                                                                     {
                                                                         color:
-                                                                            '#C27A00',
+                                                                            (darkMode ? '#FCD34D' : '#C27A00'),
                                                                     },
                                                                 ]}
                                                             >
@@ -1197,7 +1247,7 @@ export default function UniformInventoryScreen() {
                                                             <Ionicons
                                                                 name="create-outline"
                                                                 size={18}
-                                                                color="#6C4DFF"
+                                                                color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                                             />
                                                             <Text style={styles.editButtonText}>Edit</Text>
                                                         </TouchableOpacity>
@@ -1211,7 +1261,7 @@ export default function UniformInventoryScreen() {
                                                                 <Ionicons
                                                                     name="trash-outline"
                                                                     size={18}
-                                                                    color="#D64545"
+                                                                    color={(darkMode ? '#FDA4AF' : "#D64545")}
                                                                 />
                                                                 <Text style={styles.deleteStockButtonText}>Delete</Text>
                                                             </TouchableOpacity>
@@ -1284,7 +1334,7 @@ export default function UniformInventoryScreen() {
                                 <Ionicons
                                     name="close-circle"
                                     size={28}
-                                    color="#999"
+                                    color={(darkMode ? '#B8B8C7' : "#999")}
                                 />
                             </TouchableOpacity>
                         </View>
@@ -1412,7 +1462,7 @@ export default function UniformInventoryScreen() {
                                 <Ionicons
                                     name="close-circle"
                                     size={28}
-                                    color="#999"
+                                    color={(darkMode ? '#B8B8C7' : "#999")}
                                 />
                             </TouchableOpacity>
                         </View>
@@ -1576,10 +1626,10 @@ export default function UniformInventoryScreen() {
     );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (darkMode: boolean) => StyleSheet.create({
     container: {
         flex: 1,
-        backgroundColor: '#F6F4FF',
+        backgroundColor: (darkMode ? '#101018' : '#F6F4FF'),
     },
 
     scrollContent: {
@@ -1630,39 +1680,39 @@ const styles = StyleSheet.create({
     },
 
     uniformCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 21,
         padding: 15,
         flexDirection: 'row',
         alignItems: 'center',
-        elevation: 2,
+        elevation: darkMode ? 0 : 2,
     },
 
     uniformIcon: {
         width: 55,
         height: 55,
         borderRadius: 17,
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         justifyContent: 'center',
         alignItems: 'center',
         marginRight: 13,
     },
 
     uniformName: {
-        color: '#17172D',
+        color: (darkMode ? '#FFFFFF' : '#17172D'),
         fontSize: 18,
         fontWeight: '800',
     },
 
     uniformMeta: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 11,
         fontWeight: '700',
         marginTop: 3,
     },
 
     uniformCount: {
-        color: '#888',
+        color: (darkMode ? '#B8B8C7' : '#888'),
         fontSize: 10.5,
         marginTop: 3,
     },
@@ -1675,13 +1725,13 @@ const styles = StyleSheet.create({
     },
 
     sectionTitle: {
-        color: '#17172D',
+        color: (darkMode ? '#FFFFFF' : '#17172D'),
         fontSize: 20,
         fontWeight: '800',
     },
 
     sectionSubtitle: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 11.5,
         marginTop: 3,
     },
@@ -1707,13 +1757,13 @@ const styles = StyleSheet.create({
     },
 
     summaryLabel: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 10.5,
         marginTop: 1,
     },
 
     componentHeading: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 14,
         fontWeight: '800',
         marginTop: 13,
@@ -1721,11 +1771,11 @@ const styles = StyleSheet.create({
     },
 
     stockCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 20,
         padding: 14,
         marginBottom: 10,
-        elevation: 2,
+        elevation: darkMode ? 0 : 2,
     },
 
     stockTop: {
@@ -1737,38 +1787,38 @@ const styles = StyleSheet.create({
         width: 48,
         height: 48,
         borderRadius: 15,
-        backgroundColor: '#EEE7FF',
+        backgroundColor: (darkMode ? '#292440' : '#EEE7FF'),
         justifyContent: 'center',
         alignItems: 'center',
     },
 
     sizeText: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 13,
         fontWeight: '800',
     },
 
     stockTitle: {
-        color: '#17172D',
+        color: (darkMode ? '#FFFFFF' : '#17172D'),
         fontSize: 14.5,
         fontWeight: '800',
     },
 
     stockSubtitle: {
-        color: '#888',
+        color: (darkMode ? '#B8B8C7' : '#888'),
         fontSize: 10.5,
         marginTop: 3,
     },
 
     lowStockBadge: {
-        backgroundColor: '#FFF0D7',
+        backgroundColor: (darkMode ? '#3B2D16' : '#FFF0D7'),
         paddingHorizontal: 8,
         paddingVertical: 5,
         borderRadius: 8,
     },
 
     lowStockText: {
-        color: '#C27A00',
+        color: (darkMode ? '#FCD34D' : '#C27A00'),
         fontSize: 8,
         fontWeight: '800',
     },
@@ -1778,7 +1828,7 @@ const styles = StyleSheet.create({
         marginTop: 15,
         paddingTop: 12,
         borderTopWidth: 1,
-        borderTopColor: '#F0EEF5',
+        borderTopColor: (darkMode ? '#3A3A4A' : '#F0EEF5'),
     },
 
     stockStat: {
@@ -1787,13 +1837,13 @@ const styles = StyleSheet.create({
     },
 
     stockStatValue: {
-        color: '#333',
+        color: (darkMode ? '#FFFFFF' : '#333'),
         fontSize: 15,
         fontWeight: '800',
     },
 
     stockStatLabel: {
-        color: '#999',
+        color: (darkMode ? '#B8B8C7' : '#999'),
         fontSize: 9,
         marginTop: 3,
     },
@@ -1808,7 +1858,7 @@ const styles = StyleSheet.create({
         flex: 1,
         height: 43,
         borderRadius: 13,
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         flexDirection: 'row',
         justifyContent: 'center',
         alignItems: 'center',
@@ -1816,7 +1866,7 @@ const styles = StyleSheet.create({
     },
 
     editButtonText: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 12,
         fontWeight: '800',
     },
@@ -1825,7 +1875,7 @@ const styles = StyleSheet.create({
         flex: 1,
         height: 43,
         borderRadius: 13,
-        backgroundColor: '#FFF0F0',
+        backgroundColor: (darkMode ? '#3B2028' : '#FFF0F0'),
         flexDirection: 'row',
         justifyContent: 'center',
         alignItems: 'center',
@@ -1833,7 +1883,7 @@ const styles = StyleSheet.create({
     },
 
     deleteStockButtonText: {
-        color: '#D64545',
+        color: (darkMode ? '#FDA4AF' : '#D64545'),
         fontSize: 12,
         fontWeight: '800',
     },
@@ -1875,7 +1925,7 @@ const styles = StyleSheet.create({
     },
 
     emptyCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 20,
         padding: 30,
         alignItems: 'center',
@@ -1883,14 +1933,14 @@ const styles = StyleSheet.create({
     },
 
     emptyTitle: {
-        color: '#333',
+        color: (darkMode ? '#FFFFFF' : '#333'),
         fontSize: 16,
         fontWeight: '800',
         marginTop: 10,
     },
 
     emptyText: {
-        color: '#888',
+        color: (darkMode ? '#B8B8C7' : '#888'),
         fontSize: 12,
         textAlign: 'center',
         marginTop: 5,
@@ -1899,14 +1949,14 @@ const styles = StyleSheet.create({
 
     centerContainer: {
         flex: 1,
-        backgroundColor: '#F6F4FF',
+        backgroundColor: (darkMode ? '#101018' : '#F6F4FF'),
         justifyContent: 'center',
         alignItems: 'center',
         paddingHorizontal: 30,
     },
 
     loadingText: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 14,
         fontWeight: '600',
         marginTop: 12,
@@ -1916,20 +1966,20 @@ const styles = StyleSheet.create({
         width: 80,
         height: 80,
         borderRadius: 25,
-        backgroundColor: '#EEE7FF',
+        backgroundColor: (darkMode ? '#292440' : '#EEE7FF'),
         justifyContent: 'center',
         alignItems: 'center',
     },
 
     permissionTitle: {
-        color: '#17172D',
+        color: (darkMode ? '#FFFFFF' : '#17172D'),
         fontSize: 21,
         fontWeight: '800',
         marginTop: 17,
     },
 
     permissionText: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 13,
         lineHeight: 19,
         textAlign: 'center',
@@ -1957,7 +2007,7 @@ const styles = StyleSheet.create({
     },
 
     modalCard: {
-        backgroundColor: '#F8F7FC',
+        backgroundColor: (darkMode ? '#15151F' : '#F8F7FC'),
         borderTopLeftRadius: 28,
         borderTopRightRadius: 28,
         paddingHorizontal: 20,
@@ -1974,19 +2024,19 @@ const styles = StyleSheet.create({
     },
 
     modalTitle: {
-        color: '#17172D',
+        color: (darkMode ? '#FFFFFF' : '#17172D'),
         fontSize: 20,
         fontWeight: '800',
     },
 
     modalSubtitle: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 11,
         marginTop: 3,
     },
 
     inputLabel: {
-        color: '#555',
+        color: (darkMode ? '#B8B8C7' : '#555'),
         fontSize: 11,
         fontWeight: '700',
         marginTop: 11,
@@ -1994,13 +2044,13 @@ const styles = StyleSheet.create({
     },
 
     input: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderWidth: 1,
-        borderColor: '#E5E1EF',
+        borderColor: (darkMode ? '#3A3A4A' : '#E5E1EF'),
         borderRadius: 13,
         height: 46,
         paddingHorizontal: 13,
-        color: '#222',
+        color: (darkMode ? '#FFFFFF' : '#222'),
         fontSize: 13,
     },
 
@@ -2018,9 +2068,9 @@ const styles = StyleSheet.create({
     },
 
     optionChip: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderWidth: 1,
-        borderColor: '#E2DDF0',
+        borderColor: (darkMode ? '#3A3A4A' : '#E2DDF0'),
         paddingHorizontal: 13,
         paddingVertical: 10,
         borderRadius: 12,
@@ -2032,7 +2082,7 @@ const styles = StyleSheet.create({
     },
 
     optionChipText: {
-        color: '#555',
+        color: (darkMode ? '#B8B8C7' : '#555'),
         fontSize: 11.5,
         fontWeight: '700',
     },
@@ -2042,7 +2092,7 @@ const styles = StyleSheet.create({
     },
 
     helperText: {
-        color: '#999',
+        color: (darkMode ? '#B8B8C7' : '#999'),
         fontSize: 11,
         marginBottom: 4,
     },

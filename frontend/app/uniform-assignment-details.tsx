@@ -1,7 +1,11 @@
+import { StatusBar } from 'expo-status-bar';
+import { useIsFocused } from '@react-navigation/native';
+import { useTheme } from '../contexts/ThemeContext';
 import React, {
     useCallback,
     useEffect,
     useState,
+    useRef,
 } from 'react';
 
 import {
@@ -90,6 +94,11 @@ type UniformAssignment = {
 };
 
 export default function UniformAssignmentDetailsScreen() {
+    const themeFocused = useIsFocused();
+
+    const { darkMode } = useTheme();
+    const styles = makeStyles(darkMode);
+
     const router = useRouter();
 
     const params = useLocalSearchParams<{
@@ -124,6 +133,9 @@ export default function UniformAssignmentDetailsScreen() {
 
     const [returning, setReturning] =
         useState(false);
+
+    const returnLock = useRef(false);
+    const canReturn = !!user && !!assignment && (hasUniformPermission || assignment.user_id === user.user_id);
 
     const getAuthHeaders = async (includeJson = false) => {
         const token = await AsyncStorage.getItem('session_token');
@@ -243,24 +255,24 @@ export default function UniformAssignmentDetailsScreen() {
         if (status === 'returned') {
             return {
                 label: 'RETURNED',
-                background: '#F0F0F0',
-                color: '#777',
+                background: (darkMode ? '#15151F' : '#F0F0F0'),
+                color: (darkMode ? '#B8B8C7' : '#777'),
             };
         }
 
         if (status === 'partial') {
             return {
                 label: 'PARTIAL',
-                background: '#FFF4E2',
-                color: '#C27A00',
+                background: (darkMode ? '#3B2D16' : '#FFF4E2'),
+                color: (darkMode ? '#FCD34D' : '#C27A00'),
             };
         }
 
         if (status === 'pending') {
             return {
                 label: 'PENDING',
-                background: '#FFF4E2',
-                color: '#C27A00',
+                background: (darkMode ? '#3B2D16' : '#FFF4E2'),
+                color: (darkMode ? '#FCD34D' : '#C27A00'),
             };
         }
 
@@ -273,8 +285,8 @@ export default function UniformAssignmentDetailsScreen() {
                     )
                     .toUpperCase()
                 : 'ACTIVE',
-            background: '#E8FFF0',
-            color: '#22B866',
+            background: (darkMode ? '#16382B' : '#E8FFF0'),
+            color: (darkMode ? '#86EFAC' : '#22B866'),
         };
     };
 
@@ -293,52 +305,52 @@ export default function UniformAssignmentDetailsScreen() {
         if (value === 'returned') {
             return {
                 label: 'RETURNED',
-                background: '#F0F0F0',
-                color: '#777',
+                background: (darkMode ? '#15151F' : '#F0F0F0'),
+                color: (darkMode ? '#B8B8C7' : '#777'),
             };
         }
 
         if (value === 'repair') {
             return {
                 label: 'REPAIR',
-                background: '#FFF4E2',
-                color: '#C27A00',
+                background: (darkMode ? '#3B2D16' : '#FFF4E2'),
+                color: (darkMode ? '#FCD34D' : '#C27A00'),
             };
         }
 
         if (value === 'lost') {
             return {
                 label: 'LOST',
-                background: '#FFEAEA',
-                color: '#FF4D4F',
+                background: (darkMode ? '#3B2028' : '#FFEAEA'),
+                color: (darkMode ? '#FDA4AF' : '#FF4D4F'),
             };
         }
 
         if (value === 'damaged') {
             return {
                 label: 'DAMAGED',
-                background: '#FFEAEA',
-                color: '#FF4D4F',
+                background: (darkMode ? '#3B2028' : '#FFEAEA'),
+                color: (darkMode ? '#FDA4AF' : '#FF4D4F'),
             };
         }
 
         if (value === 'assigned') {
             return {
                 label: 'ASSIGNED',
-                background: '#E8FFF0',
-                color: '#22B866',
+                background: (darkMode ? '#16382B' : '#E8FFF0'),
+                color: (darkMode ? '#86EFAC' : '#22B866'),
             };
         }
 
         return {
             label: 'PENDING',
-            background: '#FFF4E2',
-            color: '#C27A00',
+            background: (darkMode ? '#3B2D16' : '#FFF4E2'),
+            color: (darkMode ? '#FCD34D' : '#C27A00'),
         };
     };
 
     const returnUniform = () => {
-        if (!assignment) return;
+        if (!assignment || !canReturn || returnLock.current) return;
 
         if (activeComponents.length === 0) {
             Alert.alert(
@@ -365,8 +377,9 @@ export default function UniformAssignmentDetailsScreen() {
     };
 
     const processReturn = async () => {
-        if (!assignment) return;
+        if (!assignment || !canReturn || returnLock.current) return;
 
+        returnLock.current = true;
         try {
             setReturning(true);
 
@@ -379,7 +392,7 @@ export default function UniformAssignmentDetailsScreen() {
             }
 
             const today =
-                new Date()
+                new Date(Date.now() + 330 * 60000)
                     .toISOString()
                     .split('T')[0];
 
@@ -434,6 +447,7 @@ export default function UniformAssignmentDetailsScreen() {
                 );
             }
 
+            await loadAssignment();
             Alert.alert(
                 'Uniform Returned',
                 'The selected uniform components have been returned successfully.',
@@ -457,6 +471,7 @@ export default function UniformAssignmentDetailsScreen() {
                 'Unable to return uniform.'
             );
         } finally {
+            returnLock.current = false;
             setReturning(false);
         }
     };
@@ -468,6 +483,7 @@ export default function UniformAssignmentDetailsScreen() {
                     styles.centerContainer
                 }
             >
+                {themeFocused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <View
                     style={
                         styles.loadingIcon
@@ -476,13 +492,13 @@ export default function UniformAssignmentDetailsScreen() {
                     <Ionicons
                         name="shirt-outline"
                         size={35}
-                        color="#6C4DFF"
+                        color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                     />
                 </View>
 
                 <ActivityIndicator
                     size="small"
-                    color="#6C4DFF"
+                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                     style={{
                         marginTop: 18,
                     }}
@@ -506,13 +522,14 @@ export default function UniformAssignmentDetailsScreen() {
                     styles.centerContainer
                 }
             >
+                {themeFocused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <View
                     style={styles.errorIcon}
                 >
                     <Ionicons
                         name="alert-circle-outline"
                         size={40}
-                        color="#FF4D4F"
+                        color={(darkMode ? '#FDA4AF' : "#FF4D4F")}
                     />
                 </View>
 
@@ -578,6 +595,7 @@ export default function UniformAssignmentDetailsScreen() {
 
     return (
         <View style={styles.container}>
+            {themeFocused && <StatusBar style="light" />}
             <ScrollView
                 showsVerticalScrollIndicator={
                     false
@@ -593,7 +611,7 @@ export default function UniformAssignmentDetailsScreen() {
                         colors={[
                             '#5B3DF5',
                         ]}
-                        tintColor="#5B3DF5"
+                        tintColor={(darkMode ? '#B5A8FF' : "#5B3DF5")}
                     />
                 }
                 contentContainerStyle={
@@ -690,7 +708,7 @@ export default function UniformAssignmentDetailsScreen() {
                             <Ionicons
                                 name="person"
                                 size={27}
-                                color="#6C4DFF"
+                                color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                             />
                         </View>
 
@@ -771,7 +789,7 @@ export default function UniformAssignmentDetailsScreen() {
                             <Ionicons
                                 name="shirt-outline"
                                 size={28}
-                                color="#6C4DFF"
+                                color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                             />
                         </View>
 
@@ -838,14 +856,14 @@ export default function UniformAssignmentDetailsScreen() {
                                 styles.summaryBox,
                                 {
                                     backgroundColor:
-                                        '#EAF3FF',
+                                        (darkMode ? '#1C304C' : '#EAF3FF'),
                                 },
                             ]}
                         >
                             <Ionicons
                                 name="shirt-outline"
                                 size={21}
-                                color="#2878D8"
+                                color={(darkMode ? '#93C5FD' : "#2878D8")}
                             />
 
                             <Text
@@ -853,7 +871,7 @@ export default function UniformAssignmentDetailsScreen() {
                                     styles.summaryValue,
                                     {
                                         color:
-                                            '#2878D8',
+                                            (darkMode ? '#93C5FD' : '#2878D8'),
                                     },
                                 ]}
                             >
@@ -876,14 +894,14 @@ export default function UniformAssignmentDetailsScreen() {
                                 styles.summaryBox,
                                 {
                                     backgroundColor:
-                                        '#E9FFF2',
+                                        (darkMode ? '#16382B' : '#E9FFF2'),
                                 },
                             ]}
                         >
                             <Ionicons
                                 name="checkmark-circle-outline"
                                 size={21}
-                                color="#22B866"
+                                color={(darkMode ? '#86EFAC' : "#22B866")}
                             />
 
                             <Text
@@ -891,7 +909,7 @@ export default function UniformAssignmentDetailsScreen() {
                                     styles.summaryValue,
                                     {
                                         color:
-                                            '#22B866',
+                                            (darkMode ? '#86EFAC' : '#22B866'),
                                     },
                                 ]}
                             >
@@ -914,14 +932,14 @@ export default function UniformAssignmentDetailsScreen() {
                                 styles.summaryBox,
                                 {
                                     backgroundColor:
-                                        '#F0F0F0',
+                                        (darkMode ? '#15151F' : '#F0F0F0'),
                                 },
                             ]}
                         >
                             <Ionicons
                                 name="return-down-back-outline"
                                 size={21}
-                                color="#777"
+                                color={(darkMode ? '#B8B8C7' : "#777")}
                             />
 
                             <Text
@@ -929,7 +947,7 @@ export default function UniformAssignmentDetailsScreen() {
                                     styles.summaryValue,
                                     {
                                         color:
-                                            '#777',
+                                            (darkMode ? '#B8B8C7' : '#777'),
                                     },
                                 ]}
                             >
@@ -954,8 +972,8 @@ export default function UniformAssignmentDetailsScreen() {
                                     backgroundColor:
                                         assignment.payment_status ===
                                             'paid'
-                                            ? '#E9FFF2'
-                                            : '#FFF4E2',
+                                            ? (darkMode ? '#16382B' : '#E9FFF2')
+                                            : (darkMode ? '#3B2D16' : '#FFF4E2'),
                                 },
                             ]}
                         >
@@ -970,8 +988,8 @@ export default function UniformAssignmentDetailsScreen() {
                                 color={
                                     assignment.payment_status ===
                                         'paid'
-                                        ? '#22B866'
-                                        : '#F59E0B'
+                                        ? (darkMode ? '#86EFAC' : '#22B866')
+                                        : (darkMode ? '#FCD34D' : '#F59E0B')
                                 }
                             />
 
@@ -982,8 +1000,8 @@ export default function UniformAssignmentDetailsScreen() {
                                         color:
                                             assignment.payment_status ===
                                                 'paid'
-                                                ? '#22B866'
-                                                : '#F59E0B',
+                                                ? (darkMode ? '#86EFAC' : '#22B866')
+                                                : (darkMode ? '#FCD34D' : '#F59E0B'),
                                     },
                                 ]}
                             >
@@ -1064,7 +1082,7 @@ export default function UniformAssignmentDetailsScreen() {
                                             <Ionicons
                                                 name="shirt-outline"
                                                 size={22}
-                                                color="#6C4DFF"
+                                                color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                                             />
                                         </View>
 
@@ -1169,8 +1187,8 @@ export default function UniformAssignmentDetailsScreen() {
                                                     {
                                                         color:
                                                             component.paid
-                                                                ? '#22B866'
-                                                                : '#F59E0B',
+                                                                ? (darkMode ? '#86EFAC' : '#22B866')
+                                                                : (darkMode ? '#FCD34D' : '#F59E0B'),
                                                     },
                                                 ]}
                                             >
@@ -1333,7 +1351,7 @@ export default function UniformAssignmentDetailsScreen() {
 
                 {/* RETURN */}
 
-                {activeComponents.length >
+                {canReturn && activeComponents.length >
                     0 && (
                         <View
                             style={styles.section}
@@ -1417,10 +1435,10 @@ export default function UniformAssignmentDetailsScreen() {
     );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (darkMode: boolean) => StyleSheet.create({
     container: {
         flex: 1,
-        backgroundColor: '#F6F4FF',
+        backgroundColor: (darkMode ? '#101018' : '#F6F4FF'),
     },
 
     scrollContent: {
@@ -1472,38 +1490,38 @@ const styles = StyleSheet.create({
     },
 
     memberCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 21,
         padding: 15,
         flexDirection: 'row',
         alignItems: 'center',
-        elevation: 2,
+        elevation: darkMode ? 0 : 2,
     },
 
     memberAvatar: {
         width: 54,
         height: 54,
         borderRadius: 17,
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         justifyContent: 'center',
         alignItems: 'center',
         marginRight: 12,
     },
 
     memberName: {
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         fontSize: 17,
         fontWeight: '800',
     },
 
     memberMeta: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 11,
         marginTop: 3,
     },
 
     memberInstrument: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 10.5,
         marginTop: 3,
         fontWeight: '700',
@@ -1522,51 +1540,51 @@ const styles = StyleSheet.create({
     },
 
     uniformCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 21,
         padding: 15,
         flexDirection: 'row',
         alignItems: 'center',
-        elevation: 2,
+        elevation: darkMode ? 0 : 2,
     },
 
     uniformIcon: {
         width: 52,
         height: 52,
         borderRadius: 17,
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         justifyContent: 'center',
         alignItems: 'center',
         marginRight: 13,
     },
 
     uniformName: {
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         fontSize: 18,
         fontWeight: '800',
     },
 
     uniformCategory: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 11,
         fontWeight: '700',
         marginTop: 3,
     },
 
     assignmentDate: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 10.5,
         marginTop: 4,
     },
 
     sectionTitle: {
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         fontSize: 20,
         fontWeight: '800',
     },
 
     sectionSubtitle: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 12,
         marginTop: 3,
     },
@@ -1592,7 +1610,7 @@ const styles = StyleSheet.create({
     },
 
     summaryLabel: {
-        color: '#696979',
+        color: (darkMode ? '#B8B8C7' : '#696979'),
         fontSize: 10.5,
         fontWeight: '600',
         marginTop: 1,
@@ -1606,11 +1624,11 @@ const styles = StyleSheet.create({
     },
 
     componentCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 21,
         padding: 15,
         marginTop: 11,
-        elevation: 2,
+        elevation: darkMode ? 0 : 2,
     },
 
     componentTop: {
@@ -1622,20 +1640,20 @@ const styles = StyleSheet.create({
         width: 44,
         height: 44,
         borderRadius: 14,
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         justifyContent: 'center',
         alignItems: 'center',
         marginRight: 11,
     },
 
     componentName: {
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         fontSize: 15,
         fontWeight: '800',
     },
 
     componentMeta: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 10.5,
         marginTop: 4,
     },
@@ -1656,7 +1674,7 @@ const styles = StyleSheet.create({
         marginTop: 13,
         paddingTop: 11,
         borderTopWidth: 1,
-        borderTopColor: '#F0EEF5',
+        borderTopColor: (darkMode ? '#3A3A4A' : '#F0EEF5'),
         flexDirection: 'row',
     },
 
@@ -1665,13 +1683,13 @@ const styles = StyleSheet.create({
     },
 
     componentInfoLabel: {
-        color: '#999',
+        color: (darkMode ? '#B8B8C7' : '#999'),
         fontSize: 9.5,
         fontWeight: '600',
     },
 
     componentInfoValue: {
-        color: '#444',
+        color: (darkMode ? '#FFFFFF' : '#444'),
         fontSize: 11.5,
         fontWeight: '700',
         marginTop: 3,
@@ -1680,13 +1698,13 @@ const styles = StyleSheet.create({
 
     inventoryBox: {
         marginTop: 12,
-        backgroundColor: '#F8F7FC',
+        backgroundColor: (darkMode ? '#15151F' : '#F8F7FC'),
         borderRadius: 13,
         padding: 11,
     },
 
     inventoryTitle: {
-        color: '#555',
+        color: (darkMode ? '#B8B8C7' : '#555'),
         fontSize: 10.5,
         fontWeight: '800',
     },
@@ -1698,25 +1716,25 @@ const styles = StyleSheet.create({
     },
 
     inventoryText: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 10.5,
     },
 
     notesCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 19,
         padding: 15,
         marginTop: 11,
     },
 
     notesLabel: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 10.5,
         fontWeight: '800',
     },
 
     notesText: {
-        color: '#555',
+        color: (darkMode ? '#B8B8C7' : '#555'),
         fontSize: 12.5,
         lineHeight: 19,
         marginTop: 4,
@@ -1745,7 +1763,7 @@ const styles = StyleSheet.create({
 
     centerContainer: {
         flex: 1,
-        backgroundColor: '#F6F4FF',
+        backgroundColor: (darkMode ? '#101018' : '#F6F4FF'),
         justifyContent: 'center',
         alignItems: 'center',
         paddingHorizontal: 30,
@@ -1755,14 +1773,14 @@ const styles = StyleSheet.create({
         width: 78,
         height: 78,
         borderRadius: 25,
-        backgroundColor: '#EEE7FF',
+        backgroundColor: (darkMode ? '#292440' : '#EEE7FF'),
         justifyContent: 'center',
         alignItems: 'center',
     },
 
     loadingText: {
         marginTop: 12,
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 15,
         fontWeight: '600',
     },
@@ -1771,7 +1789,7 @@ const styles = StyleSheet.create({
         width: 78,
         height: 78,
         borderRadius: 25,
-        backgroundColor: '#FFEAEA',
+        backgroundColor: (darkMode ? '#3B2028' : '#FFEAEA'),
         justifyContent: 'center',
         alignItems: 'center',
     },
@@ -1780,14 +1798,14 @@ const styles = StyleSheet.create({
         marginTop: 17,
         fontSize: 21,
         fontWeight: '800',
-        color: '#16162E',
+        color: (darkMode ? '#FFFFFF' : '#16162E'),
         textAlign: 'center',
     },
 
     errorMessage: {
         marginTop: 8,
         fontSize: 13,
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         textAlign: 'center',
         lineHeight: 19,
     },
@@ -1813,7 +1831,7 @@ const styles = StyleSheet.create({
     },
 
     backButtonText: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontWeight: '700',
         fontSize: 14,
     },

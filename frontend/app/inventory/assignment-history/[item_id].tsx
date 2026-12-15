@@ -1,5 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useTheme } from '../../../contexts/ThemeContext';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import api from '../../../services/api';
+import { useIsFocused } from '@react-navigation/native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
 import {
     View,
     Text,
@@ -19,7 +23,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import NotificationBell from '../../../components/common/NotificationBell';
 import { useAuth } from '../../../contexts/AuthContext';
 
-const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
+
 
 interface InventoryItem {
     item_id: string;
@@ -36,6 +40,7 @@ interface Assignment {
     user_id: string;
     user_name?: string;
     member_name?: string;
+    member?: { name?: string } | null;
     quantity: number;
     status: string;
     assigned_by?: string;
@@ -55,12 +60,19 @@ interface Member {
 type FilterType = 'all' | 'active' | 'returned';
 
 export default function AssignmentHistoryScreen() {
+    const { darkMode } = useTheme();
+    const styles = makeStyles(darkMode);
+
     const router = useRouter();
-    const { user, hasPermission } = useAuth();
+    const focused = useIsFocused();
+    const insets = useSafeAreaInsets();
+    const mutationLock = useRef(false);
+    const request = useRef(0);
+    const { user, hasPermission, loading: authLoading } = useAuth();
 
     const isAdmin = user?.role === 'admin';
     const canManageInventory =
-        isAdmin || hasPermission('inventory');
+        !!user && (isAdmin || hasPermission('inventory'));
 
     const { item_id } = useLocalSearchParams<{
         item_id: string;
@@ -90,174 +102,50 @@ export default function AssignmentHistoryScreen() {
     const [search, setSearch] =
         useState('');
 
-    const getAuthHeaders = useCallback(async (includeJson = false) => {
-        const token = await AsyncStorage.getItem('session_token');
-
-        if (!token) {
-            throw new Error('Session expired. Please login again.');
-        }
-
-        return {
-            Authorization: `Bearer ${token}`,
-            ...(includeJson ? { 'Content-Type': 'application/json' } : {}),
-        };
-    }, []);
-
     const loadData = useCallback(async () => {
+        if (!canManageInventory || !focused || !user?.user_id) return;
+        const sequence = ++request.current;
+        setError('');
         try {
-            setError('');
-
-            if (!BACKEND_URL) {
-                throw new Error(
-                    'EXPO_PUBLIC_BACKEND_URL is not configured.'
-                );
-            }
-
-            if (!item_id) {
-                throw new Error(
-                    'Inventory item ID is missing.'
-                );
-            }
-
-            /*
-             * Load the item first.
-             */
-            const itemResponse = await fetch(
-                `${BACKEND_URL}/api/inventory/${item_id}`,
-                {
-                    method: 'GET',
-                    headers: await getAuthHeaders(),
-                }
-            );
-
-            if (!itemResponse.ok) {
-                const message =
-                    await itemResponse.text();
-
-                throw new Error(
-                    message ||
-                    `Failed to load item (${itemResponse.status}).`
-                );
-            }
-
-            const itemData =
-                await itemResponse.json();
-
-            setItem(itemData);
-
-            /*
-             * The backend assignment endpoint is not exposed
-             * as a separate history GET in the current API.
-             *
-             * We therefore try the assigned inventory endpoint.
-             */
-            const assignmentResponse =
-                await fetch(
-                    `${BACKEND_URL}/api/inventory/assigned`,
-                    {
-                        method: 'GET',
-                        headers: await getAuthHeaders(),
-                    }
-                );
-
-            if (!assignmentResponse.ok) {
-                const message =
-                    await assignmentResponse.text();
-
-                throw new Error(
-                    message ||
-                    `Failed to load assignments (${assignmentResponse.status}).`
-                );
-            }
-
-            const assignmentData =
-                await assignmentResponse.json();
-
-            const assignmentList =
-                Array.isArray(assignmentData)
-                    ? assignmentData
-                    : Array.isArray(
-                        assignmentData?.items
-                    )
-                        ? assignmentData.items
-                        : [];
-
-            /*
-             * Keep only assignments belonging
-             * to this inventory item.
-             */
-            const itemAssignments =
-                assignmentList.filter(
-                    (assignment: Assignment) =>
-                        assignment.item_id ===
-                        item_id
-                );
-
-            setAssignments(
-                itemAssignments
-            );
-
-            /*
-             * Members are optional here.
-             * They are used only to improve the
-             * displayed member name if the assignment
-             * response contains only user_id.
-             */
+            if (typeof item_id !== 'string' || !item_id) throw new Error('Inventory item ID is missing.');
+            const [itemResponse, listResponse] = await Promise.all([
+                api.get(`/inventory/${encodeURIComponent(item_id)}`),
+                api.get('/inventory/assigned'),
+            ]);
+            if (sequence !== request.current) return;
+            if (itemResponse.data?.item_id !== item_id || !Array.isArray(listResponse.data)) throw new Error('Invalid inventory response.');
+            setItem(itemResponse.data);
+            setAssignments(listResponse.data.filter((entry: Assignment) => entry.item_id === item_id));
+            setMembers([]);
+            // Older records may lack an embedded member name.
             try {
-                const membersResponse =
-                    await fetch(
-                        `${BACKEND_URL}/api/attendance/members`,
-                        {
-                            method: 'GET',
-                            headers: await getAuthHeaders(),
-                        }
-                    );
-
-                if (membersResponse.ok) {
-                    const membersData =
-                        await membersResponse.json();
-
-                    const memberList =
-                        Array.isArray(
-                            membersData
-                        )
-                            ? membersData
-                            : [];
-
-                    setMembers(
-                        memberList
-                    );
-                }
-            } catch {
-                /*
-                 * Member lookup is optional.
-                 * Assignment history can still
-                 * work without it.
-                 */
-            }
-        } catch (err: any) {
-            console.error(
-                'Assignment history error:',
-                err
-            );
-
-            setError(
-                err?.message ||
-                'Unable to load assignment history.'
-            );
+                const response = await api.get('/attendance/members');
+                if (sequence === request.current && Array.isArray(response.data)) setMembers(response.data);
+            } catch { /* History remains available without optional lookup. */ }
+        } catch (err: unknown) {
+            if (sequence !== request.current) return;
+            setItem(null);
+            setError(err instanceof Error ? err.message : 'Unable to load inventory data.');
         } finally {
-            setLoading(false);
-            setRefreshing(false);
+            if (sequence === request.current) {
+                setLoading(false);
+                setRefreshing(false);
+            }
         }
-    }, [item_id, getAuthHeaders]);
+    }, [item_id, canManageInventory, focused, user?.user_id]);
 
     useEffect(() => {
-        loadData();
-    }, [loadData]);
+        if (focused && canManageInventory) {
+            setLoading(true);
+            void loadData();
+        }
+        return () => { request.current += 1; };
+    }, [focused, canManageInventory, loadData]);
 
-    const getMemberName = (
+    const getMemberName = useCallback((
         assignment: Assignment
     ) => {
+        if (assignment.member?.name) return assignment.member.name;
         if (
             assignment.member_name
         ) {
@@ -282,7 +170,7 @@ export default function AssignmentHistoryScreen() {
         }
 
         return `Member ${assignment.user_id}`;
-    };
+    }, [members]);
 
     const filteredAssignments =
         useMemo(() => {
@@ -346,7 +234,7 @@ export default function AssignmentHistoryScreen() {
             assignments,
             filter,
             search,
-            members,
+            getMemberName,
         ]);
 
     const activeAssignments =
@@ -418,46 +306,11 @@ export default function AssignmentHistoryScreen() {
                 return;
             }
 
+            if (mutationLock.current || !focused || assignment.status !== 'assigned') return;
+            mutationLock.current = true;
             try {
-                setSubmittingId(
-                    assignment.assignment_id
-                );
-
-                const response =
-                    await fetch(
-                        `${BACKEND_URL}/api/inventory/assignment/${assignment.assignment_id}/return`,
-                        {
-                            method: 'PUT',
-                            headers: await getAuthHeaders(true),
-                            body: JSON.stringify({}),
-                        }
-                    );
-
-                const responseText =
-                    await response.text();
-
-                let responseData:
-                    any = null;
-
-                try {
-                    responseData =
-                        responseText
-                            ? JSON.parse(
-                                responseText
-                            )
-                            : null;
-                } catch {
-                    responseData =
-                        null;
-                }
-
-                if (!response.ok) {
-                    throw new Error(
-                        responseData?.detail ||
-                        responseText ||
-                        `Return failed (${response.status}).`
-                    );
-                }
+                setSubmittingId(assignment.assignment_id);
+                await api.put(`/inventory/assignment/${encodeURIComponent(assignment.assignment_id)}/return`, {});
 
                 Alert.alert(
                     'Item Returned',
@@ -474,9 +327,11 @@ export default function AssignmentHistoryScreen() {
                 Alert.alert(
                     'Unable to Return',
                     err?.message ||
-                    'Failed to return item.'
+                    'Failed to return item. Refresh history before retrying.'
                 );
+                await loadData();
             } finally {
+                mutationLock.current = false;
                 setSubmittingId(
                     null
                 );
@@ -490,13 +345,14 @@ export default function AssignmentHistoryScreen() {
         null
     );
 
-    if (!canManageInventory) {
+    if (!authLoading && !canManageInventory) {
         return (
             <View style={styles.centerContainer}>
+                {focused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <MaterialCommunityIcons
                     name="lock-outline"
                     size={54}
-                    color="#777"
+                    color={(darkMode ? '#B8B8C7' : "#777")}
                 />
 
                 <Text style={styles.errorTitle}>
@@ -519,16 +375,17 @@ export default function AssignmentHistoryScreen() {
         );
     }
 
-    if (loading) {
+    if (authLoading || loading) {
         return (
             <View
                 style={
                     styles.centerContainer
                 }
             >
+                {focused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <ActivityIndicator
                     size="large"
-                    color="#6C4DFF"
+                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                 />
 
                 <Text
@@ -549,6 +406,7 @@ export default function AssignmentHistoryScreen() {
                     styles.centerContainer
                 }
             >
+                {focused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <MaterialCommunityIcons
                     name="history"
                     size={54}
@@ -598,15 +456,14 @@ export default function AssignmentHistoryScreen() {
                 styles.container
             }
         >
+            {focused && <StatusBar style="light" />}
             {/* Header */}
             <LinearGradient
                 colors={[
                     '#6C4DFF',
                     '#8B6FFF',
                 ]}
-                style={
-                    styles.header
-                }
+                style={[styles.header, { paddingTop: insets.top + 12 }]}
             >
                 <View
                     style={
@@ -779,7 +636,7 @@ export default function AssignmentHistoryScreen() {
                     <Ionicons
                         name="search-outline"
                         size={20}
-                        color="#888"
+                        color={(darkMode ? '#B8B8C7' : "#888")}
                     />
 
                     <TextInput
@@ -788,7 +645,7 @@ export default function AssignmentHistoryScreen() {
                             setSearch
                         }
                         placeholder="Search member..."
-                        placeholderTextColor="#999"
+                        placeholderTextColor={(darkMode ? '#A5A5B8' : "#999")}
                         style={
                             styles.searchInput
                         }
@@ -806,7 +663,7 @@ export default function AssignmentHistoryScreen() {
                                 <Ionicons
                                     name="close-circle"
                                     size={19}
-                                    color="#aaa"
+                                    color={(darkMode ? '#B8B8C7' : "#aaa")}
                                 />
                             </TouchableOpacity>
                         )}
@@ -929,7 +786,7 @@ export default function AssignmentHistoryScreen() {
                             <Ionicons
                                 name="people-outline"
                                 size={34}
-                                color="#999"
+                                color={(darkMode ? '#B8B8C7' : "#999")}
                             />
                         </View>
 
@@ -1043,8 +900,8 @@ export default function AssignmentHistoryScreen() {
                                                 {
                                                     backgroundColor:
                                                         active
-                                                            ? '#EAF9F0'
-                                                            : '#F1F1F4',
+                                                            ? (darkMode ? '#16382B' : '#EAF9F0')
+                                                            : (darkMode ? '#15151F' : '#F1F1F4'),
                                                 },
                                             ]}
                                         >
@@ -1066,8 +923,8 @@ export default function AssignmentHistoryScreen() {
                                                     {
                                                         color:
                                                             active
-                                                                ? '#18864B'
-                                                                : '#777',
+                                                                ? (darkMode ? '#86EFAC' : '#18864B')
+                                                                : (darkMode ? '#B8B8C7' : '#777'),
                                                     },
                                                 ]}
                                             >
@@ -1168,7 +1025,7 @@ export default function AssignmentHistoryScreen() {
                                             <Ionicons
                                                 name="chatbubble-outline"
                                                 size={15}
-                                                color="#777"
+                                                color={(darkMode ? '#B8B8C7' : "#777")}
                                             />
 
                                             <Text
@@ -1205,14 +1062,14 @@ export default function AssignmentHistoryScreen() {
                                             {returning ? (
                                                 <ActivityIndicator
                                                     size="small"
-                                                    color="#D64545"
+                                                    color={(darkMode ? '#FDA4AF' : "#D64545")}
                                                 />
                                             ) : (
                                                 <>
                                                     <Ionicons
                                                         name="return-down-back-outline"
                                                         size={19}
-                                                        color="#D64545"
+                                                        color={(darkMode ? '#FDA4AF' : "#D64545")}
                                                     />
 
                                                     <Text
@@ -1274,10 +1131,10 @@ function formatDate(
     }
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (darkMode: boolean) => StyleSheet.create({
     container: {
         flex: 1,
-        backgroundColor: '#F7F7FB',
+        backgroundColor: (darkMode ? '#101018' : '#F7F7FB'),
     },
 
     header: {
@@ -1327,13 +1184,13 @@ const styles = StyleSheet.create({
     },
 
     summaryCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 17,
         paddingVertical: 17,
         flexDirection: 'row',
         alignItems: 'center',
         marginBottom: 13,
-        elevation: 1,
+        elevation: darkMode ? 0 : 1,
     },
 
     summaryItem: {
@@ -1344,12 +1201,12 @@ const styles = StyleSheet.create({
     summaryValue: {
         fontSize: 22,
         fontWeight: '900',
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
     },
 
     summaryLabel: {
         fontSize: 11,
-        color: '#888',
+        color: (darkMode ? '#B8B8C7' : '#888'),
         marginTop: 3,
     },
 
@@ -1361,7 +1218,7 @@ const styles = StyleSheet.create({
 
     searchContainer: {
         height: 50,
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 14,
         paddingHorizontal: 14,
         flexDirection: 'row',
@@ -1373,7 +1230,7 @@ const styles = StyleSheet.create({
         flex: 1,
         marginHorizontal: 9,
         fontSize: 14,
-        color: '#222',
+        color: (darkMode ? '#FFFFFF' : '#222'),
     },
 
     filterScroll: {
@@ -1388,7 +1245,7 @@ const styles = StyleSheet.create({
         paddingHorizontal: 17,
         height: 37,
         borderRadius: 20,
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         alignItems: 'center',
         justifyContent: 'center',
     },
@@ -1399,7 +1256,7 @@ const styles = StyleSheet.create({
 
     filterText: {
         fontSize: 12,
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontWeight: '700',
     },
 
@@ -1417,20 +1274,20 @@ const styles = StyleSheet.create({
     sectionTitle: {
         fontSize: 17,
         fontWeight: '800',
-        color: '#222',
+        color: (darkMode ? '#FFFFFF' : '#222'),
     },
 
     resultCount: {
         fontSize: 11,
-        color: '#888',
+        color: (darkMode ? '#B8B8C7' : '#888'),
     },
 
     assignmentCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 17,
         padding: 15,
         marginBottom: 11,
-        elevation: 1,
+        elevation: darkMode ? 0 : 1,
     },
 
     assignmentTop: {
@@ -1442,13 +1299,13 @@ const styles = StyleSheet.create({
         width: 45,
         height: 45,
         borderRadius: 23,
-        backgroundColor: '#EAE5FF',
+        backgroundColor: (darkMode ? '#292440' : '#EAE5FF'),
         alignItems: 'center',
         justifyContent: 'center',
     },
 
     avatarText: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 17,
         fontWeight: '900',
     },
@@ -1462,12 +1319,12 @@ const styles = StyleSheet.create({
     memberName: {
         fontSize: 14,
         fontWeight: '800',
-        color: '#222',
+        color: (darkMode ? '#FFFFFF' : '#222'),
     },
 
     memberId: {
         fontSize: 10,
-        color: '#999',
+        color: (darkMode ? '#B8B8C7' : '#999'),
         marginTop: 3,
     },
 
@@ -1501,27 +1358,27 @@ const styles = StyleSheet.create({
     detailBox: {
         flex: 1,
         minWidth: 90,
-        backgroundColor: '#F7F7FA',
+        backgroundColor: (darkMode ? '#15151F' : '#F7F7FA'),
         borderRadius: 11,
         padding: 10,
     },
 
     detailLabel: {
         fontSize: 10,
-        color: '#999',
+        color: (darkMode ? '#B8B8C7' : '#999'),
         marginBottom: 3,
     },
 
     detailValue: {
         fontSize: 12,
-        color: '#333',
+        color: (darkMode ? '#FFFFFF' : '#333'),
         fontWeight: '700',
     },
 
     remarksBox: {
         flexDirection: 'row',
         alignItems: 'flex-start',
-        backgroundColor: '#F7F7FA',
+        backgroundColor: (darkMode ? '#15151F' : '#F7F7FA'),
         borderRadius: 11,
         padding: 10,
         marginTop: 9,
@@ -1530,7 +1387,7 @@ const styles = StyleSheet.create({
     remarksText: {
         flex: 1,
         fontSize: 11,
-        color: '#666',
+        color: (darkMode ? '#B8B8C7' : '#666'),
         lineHeight: 16,
         marginLeft: 7,
     },
@@ -1538,7 +1395,7 @@ const styles = StyleSheet.create({
     returnButton: {
         height: 43,
         borderRadius: 12,
-        backgroundColor: '#FFF0F0',
+        backgroundColor: (darkMode ? '#3B2028' : '#FFF0F0'),
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'center',
@@ -1550,14 +1407,14 @@ const styles = StyleSheet.create({
     },
 
     returnButtonText: {
-        color: '#D64545',
+        color: (darkMode ? '#FDA4AF' : '#D64545'),
         fontSize: 13,
         fontWeight: '800',
         marginLeft: 7,
     },
 
     emptyCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 17,
         padding: 35,
         alignItems: 'center',
@@ -1567,7 +1424,7 @@ const styles = StyleSheet.create({
         width: 64,
         height: 64,
         borderRadius: 32,
-        backgroundColor: '#F1F1F4',
+        backgroundColor: (darkMode ? '#15151F' : '#F1F1F4'),
         alignItems: 'center',
         justifyContent: 'center',
     },
@@ -1575,13 +1432,13 @@ const styles = StyleSheet.create({
     emptyTitle: {
         fontSize: 15,
         fontWeight: '800',
-        color: '#333',
+        color: (darkMode ? '#FFFFFF' : '#333'),
         marginTop: 12,
     },
 
     emptyText: {
         fontSize: 12,
-        color: '#888',
+        color: (darkMode ? '#B8B8C7' : '#888'),
         textAlign: 'center',
         marginTop: 5,
         lineHeight: 18,
@@ -1589,7 +1446,7 @@ const styles = StyleSheet.create({
 
     centerContainer: {
         flex: 1,
-        backgroundColor: '#F7F7FB',
+        backgroundColor: (darkMode ? '#101018' : '#F7F7FB'),
         alignItems: 'center',
         justifyContent: 'center',
         padding: 30,
@@ -1597,19 +1454,19 @@ const styles = StyleSheet.create({
 
     loadingText: {
         marginTop: 12,
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 14,
     },
 
     errorTitle: {
         fontSize: 18,
         fontWeight: '800',
-        color: '#222',
+        color: (darkMode ? '#FFFFFF' : '#222'),
         marginTop: 14,
     },
 
     errorText: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         textAlign: 'center',
         textAlignVertical: 'center',
         marginTop: 7,

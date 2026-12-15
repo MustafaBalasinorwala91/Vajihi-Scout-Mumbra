@@ -1,321 +1,102 @@
-import { wp, hp } from '../utils/responsive';
-import { rf } from '../utils/fonts';
-import React, { useEffect, useState } from 'react';
-import { TouchableOpacity } from 'react-native';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
+import { View, Text, FlatList, StyleSheet, StatusBar, RefreshControl, TouchableOpacity, ActivityIndicator } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import {
-    View,
-    Text,
-    FlatList,
-    StyleSheet,
-    StatusBar,
-    RefreshControl,
-} from 'react-native';
-
+import { useFocusEffect, useRouter } from 'expo-router';
+import { useIsFocused } from '@react-navigation/native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useTheme } from '../contexts/ThemeContext';
+import { useAuth } from '../contexts/AuthContext';
+import { wp, hp } from '../utils/responsive';
+import { rf } from '../utils/fonts';
 import api from '../services/api';
-import { useRouter } from 'expo-router';
+
+type Notification = { notification_id: string; title: string; message: string; created_at: string };
+function isNotification(value: unknown): value is Notification {
+    if (!value || typeof value !== 'object') return false;
+    const n = value as Partial<Notification>;
+    return typeof n.notification_id === 'string' && !!n.notification_id && typeof n.title === 'string' && typeof n.message === 'string' && typeof n.created_at === 'string';
+}
+function dateLabel(value: string) {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? 'Date unavailable' : date.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true });
+}
 export default function NotificationsScreen() {
-
-    const [loading, setLoading] = useState(true);
     const router = useRouter();
-    const [notifications, setNotifications] = useState<any[]>([]);
-    const [refreshing, setRefreshing] =
-        useState(false);
-    const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
-
-    useEffect(() => {
-
-        loadNotifications();
-
-        markAllRead();
-
-    }, []);
-    const loadNotifications = async () => {
-
+    const { user } = useAuth();
+    const { theme, darkMode } = useTheme();
+    const insets = useSafeAreaInsets();
+    const focused = useIsFocused();
+    const styles = useMemo(() => createStyles(theme, darkMode), [theme, darkMode]);
+    const [notifications, setNotifications] = useState<Notification[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [refreshing, setRefreshing] = useState(false);
+    const [error, setError] = useState('');
+    const [readError, setReadError] = useState(false);
+    const request = useRef<AbortController | null>(null);
+    const load = useCallback(async (refresh = false) => {
+        request.current?.abort();
+        const controller = new AbortController();
+        request.current = controller;
+        const { signal } = controller;
+        setError(''); setReadError(false); setRefreshing(refresh); setLoading(!refresh);
         try {
-
-            setLoading(true);
-
-            const token =
-                await AsyncStorage.getItem(
-                    'session_token'
-                );
-            if (!token) return;
-
-            const response = await api.get(
-                `${BACKEND_URL}/api/notifications/my`,
-                {
-                    headers: {
-                        Authorization: `Bearer ${token}`,
-                    },
-                }
-            );
-
-            const sortedNotifications =
-                response.data.sort(
-                    (a: any, b: any) =>
-                        new Date(b.created_at).getTime() -
-                        new Date(a.created_at).getTime()
-                );
-
-            setNotifications(sortedNotifications);
-
-        } catch (error) {
-
-            console.error(error);
-
-        } finally {
-
-            setLoading(false);
-
-        }
-    };
-    const onRefresh = async () => {
-
-        setRefreshing(true);
-
-        await loadNotifications();
-
-        setRefreshing(false);
-    };
-    const markAllRead = async () => {
-
-        try {
-
-            const token =
-                await AsyncStorage.getItem(
-                    'session_token'
-                );
-            if (!token) return;
-
-            await api.put(
-                `${BACKEND_URL}/api/notifications/read-all`,
-                {},
-                {
-                    headers: {
-                        Authorization: `Bearer ${token}`,
-                    },
-                }
-            );
-
-        } catch (error) {
-
-            console.error(error);
-
-        }
-    };
-    if (loading) {
-
-        return (
-
-            <View style={styles.container}>
-
-                <StatusBar barStyle="light-content" />
-
-                <LinearGradient
-                    colors={['#2B145A', '#5B3DF5']}
-                    style={styles.header}
-                >
-                    <View style={styles.headerTop}>
-
-                        <TouchableOpacity
-                            activeOpacity={0.8}
-                            style={styles.backButton}
-                            onPress={() => router.back()}
-                        >
-                            <Ionicons
-                                name="arrow-back"
-                                size={22}
-                                color="#fff"
-                            />
-                        </TouchableOpacity>
-
-                        <View style={styles.headerTextWrapper}>
-                            <Text style={styles.headerTitle}>
-                                Notifications
-                            </Text>
-
-                            <Text style={styles.headerSubtitle}>
-                                Latest updates and notifications
-                            </Text>
-                        </View>
-
-                    </View>
-                </LinearGradient>
-
-                <View style={styles.loadingContainer}>
-                    <Ionicons
-                        name="notifications"
-                        size={40}
-                        color="#5B3DF5"
-                    />
-                </View>
-
-            </View>
-
-        );
-    }
-
+            if (!user?.user_id) throw new Error('Authentication required');
+            const { data } = await api.get('/notifications/my', { signal });
+            if (signal.aborted) return;
+            if (!Array.isArray(data) || !data.every(isNotification) || new Set(data.map(n => n.notification_id)).size !== data.length) throw new Error('Invalid notification response');
+            const sorted = [...data].sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0));
+            setNotifications(sorted);
+            if (sorted.length) {
+                try { await api.put('/notifications/read-all', {}, { signal }); }
+                catch { if (!signal.aborted) setReadError(true); }
+            }
+        } catch { if (!signal.aborted) setError('Unable to load notifications. Please try again.'); }
+        finally { if (!signal.aborted) { setLoading(false); setRefreshing(false); } }
+    }, [user?.user_id]);
+    useFocusEffect(useCallback(() => {
+        setNotifications([]);
+        void load();
+        return () => request.current?.abort();
+    }, [load]));
     return (
-
-
         <View style={styles.container}>
-
-            <StatusBar
-                barStyle="light-content"
-            />
-
-            <LinearGradient
-                colors={['#2B145A', '#5B3DF5']}
-                style={styles.header}
-            >
-
+            {focused && <StatusBar barStyle="light-content" />}
+            <LinearGradient colors={['#2B145A', '#5B3DF5']} style={[styles.header, { paddingTop: insets.top + 12 }]}>
                 <View style={styles.headerTop}>
-
-                    <TouchableOpacity
-                        activeOpacity={0.8}
-                        style={styles.backButton}
-                        onPress={() => router.back()}
-                    >
-                        <Ionicons
-                            name="arrow-back"
-                            size={22}
-                            color="#fff"
-                        />
+                    <TouchableOpacity accessibilityRole="button" accessibilityLabel="Go back" activeOpacity={0.8} style={styles.backButton} onPress={() => router.canGoBack() ? router.back() : router.replace('/(tabs)/home')}>
+                        <Ionicons name="arrow-back" size={22} color="#fff" />
                     </TouchableOpacity>
-
                     <View style={styles.headerTextWrapper}>
-
-                        <Text style={styles.headerTitle}>
-                            Notifications
-                        </Text>
-
-                        <Text style={styles.headerSubtitle}>
-                            Latest updates and notifications
-                        </Text>
-
+                        <Text style={styles.headerTitle}>Notifications</Text>
+                        <Text style={styles.headerSubtitle}>Latest updates and notifications</Text>
                     </View>
-
                 </View>
-
             </LinearGradient>
-
-            <FlatList
-
-                refreshControl={
-                    <RefreshControl
-                        refreshing={refreshing}
-                        onRefresh={onRefresh}
-                        colors={['#5B3DF5']}
-                        tintColor="#5B3DF5"
-                    />
-                }
-                data={notifications}
-
-                keyExtractor={(item) =>
-                    item.notification_id.toString()
-                }
-
-                showsVerticalScrollIndicator={false}
-
-                contentContainerStyle={{
-                    paddingTop: 20,
-                    paddingBottom: 40,
-                }}
-                ListEmptyComponent={
-                    <View style={styles.emptyWrapper}>
-
-                        <Ionicons
-                            name="notifications-off-outline"
-                            size={70}
-                            color="#C7C7C7"
-                        />
-
-                        <Text style={styles.emptyTitle}>
-                            No Notifications Yet
-                        </Text>
-
-                        <Text style={styles.emptySubtext}>
-                            Organization updates will appear here
-                        </Text>
-
-                    </View>
-                }
-
-                renderItem={({ item }) => {
-
-                    return (
-
-                        <TouchableOpacity
-                            activeOpacity={0.85}
-                            style={styles.card}
-                        >
-                            <View style={styles.iconContainer}>
-
-                                <Text style={styles.icon}>
-
-                                    {
-                                        item.title?.includes('Attendance')
-                                            ? '📅'
-
-                                            : item.title?.includes('Fee')
-                                                ? '💰'
-
-                                                : item.title?.includes('Permission')
-                                                    ? '🛡'
-
-                                                    : item.title?.includes('Profile')
-                                                        ? '👤'
-
-                                                        : '🔔'
-                                    }
-
-                                </Text>
-                            </View>
-
-                            <View style={styles.content}>
-
-                                <Text style={styles.cardTitle}>
-                                    {item.title}
-                                </Text>
-
-                                <Text style={styles.message}>
-                                    {item.message}
-                                </Text>
-                                <Text style={styles.timeText}>
-                                    {new Date(item.created_at).toLocaleString('en-IN', {
-                                        timeZone: 'Asia/Kolkata',
-                                        day: '2-digit',
-                                        month: '2-digit',
-                                        year: 'numeric',
-                                        hour: '2-digit',
-                                        minute: '2-digit',
-                                        hour12: true,
-                                    })}
-                                </Text>
-                            </View>
-
-                        </TouchableOpacity>
-                    )
-                }
-                }
-
-            />
-
+            {loading ? <View style={styles.loadingContainer}><ActivityIndicator size="large" color={theme.accent} /></View> : (
+                <FlatList data={notifications} keyExtractor={item => item.notification_id} showsVerticalScrollIndicator={false}
+                    refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void load(true)} colors={[theme.accent]} tintColor={theme.accent} />}
+                    contentContainerStyle={{ paddingTop: 20, paddingBottom: 40 + insets.bottom }}
+                    ListHeaderComponent={error || readError ? <TouchableOpacity accessibilityRole="button" onPress={() => void load(true)} style={[styles.card, { backgroundColor: theme.warningBackground }]}><Text style={{ color: theme.warning, flex: 1 }}>{error || 'Notifications loaded, but read status could not be confirmed.'} Tap to retry.</Text></TouchableOpacity> : null}
+                    ListEmptyComponent={!error ? <View style={styles.emptyWrapper}><Ionicons name="notifications-off-outline" size={70} color={theme.subtitle} /><Text style={styles.emptyTitle}>No Notifications Yet</Text><Text style={styles.emptySubtext}>Organization updates will appear here</Text></View> : null}
+                    renderItem={({ item }) => <View style={styles.card}>
+                        <View style={styles.iconContainer}><Text style={styles.icon}>{item.title.includes('Attendance') ? '📅' : item.title.includes('Fee') ? '💰' : item.title.includes('Permission') ? '🛡' : item.title.includes('Profile') ? '👤' : '🔔'}</Text></View>
+                        <View style={styles.content}><Text style={styles.cardTitle}>{item.title}</Text><Text style={styles.message}>{item.message}</Text><Text style={styles.timeText}>{dateLabel(item.created_at)}</Text></View>
+                    </View>}
+                />
+            )}
         </View>
     );
 }
 
-const styles = StyleSheet.create({
+const createStyles = (theme: ReturnType<typeof useTheme>['theme'], darkMode: boolean) => StyleSheet.create({
     container: {
         flex: 1,
-        backgroundColor: '#F5F5F5',
+        backgroundColor: theme.background,
     },
 
     header: {
-        paddingTop: hp(8),
+        paddingTop: 12,
         paddingBottom: hp(3.5),
         paddingHorizontal: wp(6),
 
@@ -346,8 +127,8 @@ const styles = StyleSheet.create({
     },
 
     backButton: {
-        width: wp(11),
-        height: wp(11),
+        width: Math.max(44, wp(11)),
+        height: Math.max(44, wp(11)),
 
         borderRadius: wp(3.5),
 
@@ -358,7 +139,7 @@ const styles = StyleSheet.create({
     },
 
     card: {
-        backgroundColor: '#fff',
+        backgroundColor: theme.card,
 
         overflow: 'hidden',
 
@@ -366,7 +147,7 @@ const styles = StyleSheet.create({
         marginBottom: hp(2),
 
         borderWidth: 1,
-        borderColor: '#F1ECFF',
+        borderColor: theme.border,
 
         borderRadius: wp(7),
 
@@ -376,10 +157,10 @@ const styles = StyleSheet.create({
         alignItems: 'flex-start',
 
         shadowColor: '#000',
-        shadowOpacity: 0.08,
+        shadowOpacity: darkMode ? 0 : 0.08,
         shadowRadius: 10,
 
-        elevation: 4,
+        elevation: darkMode ? 0 : 4,
     },
 
     iconContainer: {
@@ -388,7 +169,7 @@ const styles = StyleSheet.create({
 
         borderRadius: wp(5),
 
-        backgroundColor: '#EEE9FF',
+        backgroundColor: theme.iconBackground,
 
         justifyContent: 'center',
         alignItems: 'center',
@@ -414,7 +195,7 @@ const styles = StyleSheet.create({
         marginTop: hp(2),
         fontSize: rf(18),
         fontWeight: '700',
-        color: '#444',
+        color: theme.title,
         textAlign: 'center',
     },
 
@@ -422,19 +203,19 @@ const styles = StyleSheet.create({
         marginTop: hp(1),
         fontSize: rf(13),
         textAlign: 'center',
-        color: '#888',
+        color: theme.subtitle,
     },
 
     cardTitle: {
         fontSize: rf(16),
         fontWeight: '800',
-        color: '#16162E',
+        color: theme.title,
     },
 
     message: {
         marginTop: hp(1),
 
-        color: '#666',
+        color: theme.subtitle,
 
         fontSize: rf(14),
         lineHeight: rf(20),
@@ -445,7 +226,7 @@ const styles = StyleSheet.create({
     timeText: {
         marginTop: hp(1),
         fontSize: rf(11),
-        color: '#999',
+        color: theme.subtitle,
     },
 
     loadingContainer: {

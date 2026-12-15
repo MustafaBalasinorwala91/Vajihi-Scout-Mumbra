@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useTheme } from '../../../contexts/ThemeContext';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     View,
     Text,
@@ -13,11 +14,14 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 import { LinearGradient } from 'expo-linear-gradient';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import api from '../../../services/api';
+import { useIsFocused } from '@react-navigation/native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
 
 import NotificationBell from '../../../components/common/NotificationBell';
 import { useAuth } from '../../../contexts/AuthContext';
-const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
+
 
 interface InventoryItem {
     item_id: string;
@@ -35,14 +39,21 @@ interface Member {
 }
 
 export default function AssignInventoryItemScreen() {
-    const router = useRouter();
+    const { darkMode } = useTheme();
+    const styles = makeStyles(darkMode);
 
-    const { user, hasPermission } = useAuth();
+    const router = useRouter();
+    const focused = useIsFocused();
+    const insets = useSafeAreaInsets();
+    const mutationLock = useRef(false);
+    const request = useRef(0);
+
+    const { user, hasPermission, loading: authLoading } = useAuth();
 
     const isAdmin = user?.role === 'admin';
 
     const canManageInventory =
-        isAdmin || hasPermission('inventory');
+        !!user && (isAdmin || hasPermission('inventory'));
 
     const { id } = useLocalSearchParams<{
         id: string;
@@ -63,112 +74,40 @@ export default function AssignInventoryItemScreen() {
     const [submitting, setSubmitting] = useState(false);
     const [error, setError] = useState('');
 
-    const getAuthHeaders = async (includeJson = false) => {
-        const token = await AsyncStorage.getItem('session_token');
-
-        if (!token) {
-            throw new Error('Session expired. Please login again.');
-        }
-
-        return {
-            ...(includeJson
-                ? { 'Content-Type': 'application/json' }
-                : {}),
-            Authorization: `Bearer ${token}`,
-        };
-    };
-
     const loadData = useCallback(async () => {
+        if (!canManageInventory || !focused || !user?.user_id) return;
+        const sequence = ++request.current;
+        setError('');
         try {
-            setLoading(true);
-            setError('');
-
-            if (!BACKEND_URL) {
-                throw new Error(
-                    'EXPO_PUBLIC_BACKEND_URL is not configured.'
-                );
-            }
-
-            if (!id) {
-                throw new Error(
-                    'Inventory item ID is missing.'
-                );
-            }
-
-            const authHeaders = await getAuthHeaders();
-
-            const [itemResponse, membersResponse] =
-                await Promise.all([
-                    fetch(
-                        `${BACKEND_URL}/api/inventory/${id}`,
-                        {
-                            method: 'GET',
-                            headers: authHeaders,
-                        }
-                    ),
-
-                    fetch(
-                        `${BACKEND_URL}/api/attendance/members`,
-                        {
-                            method: 'GET',
-                            headers: authHeaders,
-                        }
-                    ),
-                ]);
-
-            if (!itemResponse.ok) {
-                const message =
-                    await itemResponse.text();
-
-                throw new Error(
-                    message ||
-                    `Failed to load item (${itemResponse.status}).`
-                );
-            }
-
-            if (!membersResponse.ok) {
-                const message =
-                    await membersResponse.text();
-
-                throw new Error(
-                    message ||
-                    `Failed to load members (${membersResponse.status}).`
-                );
-            }
-
-            const itemData =
-                await itemResponse.json();
-
-            const membersData =
-                await membersResponse.json();
-
-            setItem(itemData);
-
-            const memberList = Array.isArray(
-                membersData
-            )
-                ? membersData
-                : [];
-
-            setMembers(memberList);
-        } catch (err: any) {
-            console.error(
-                'Assign inventory load error:',
-                err
-            );
-
-            setError(
-                err?.message ||
-                'Unable to load assignment data.'
-            );
+            if (typeof id !== 'string' || !id) throw new Error('Inventory item ID is missing.');
+            const [itemResponse, listResponse] = await Promise.all([
+                api.get(`/inventory/${encodeURIComponent(id)}`),
+                api.get('/attendance/members'),
+            ]);
+            if (sequence !== request.current) return;
+            if (itemResponse.data?.item_id !== id || !Array.isArray(listResponse.data)) throw new Error('Invalid inventory response.');
+            setItem(itemResponse.data);
+            setMembers(listResponse.data.filter((entry: Member) => entry.role !== 'admin'));
+            setSelectedMember(null);
+        } catch (err: unknown) {
+            if (sequence !== request.current) return;
+            setItem(null);
+            setError(err instanceof Error ? err.message : 'Unable to load inventory data.');
         } finally {
-            setLoading(false);
+            if (sequence === request.current) {
+                setLoading(false);
+
+            }
         }
-    }, [id]);
+    }, [id, canManageInventory, focused, user?.user_id]);
 
     useEffect(() => {
-        loadData();
-    }, [loadData]);
+        if (focused && canManageInventory) {
+            setLoading(true);
+            void loadData();
+        }
+        return () => { request.current += 1; };
+    }, [focused, canManageInventory, loadData]);
 
     const filteredMembers = useMemo(() => {
         const text = search
@@ -186,10 +125,7 @@ export default function AssignInventoryItemScreen() {
         );
     }, [members, search]);
 
-    const numericQuantity = Math.max(
-        0,
-        Number.parseInt(quantity, 10) || 0
-    );
+    const numericQuantity = /^\d+$/.test(quantity.trim()) && Number.isSafeInteger(Number(quantity)) ? Number(quantity) : 0;
 
     const handleAssign = async () => {
         if (!canManageInventory) {
@@ -204,7 +140,7 @@ export default function AssignInventoryItemScreen() {
             return;
         }
 
-        if (!selectedMember) {
+        if (!selectedMember || !members.some(member => member.user_id === selectedMember.user_id)) {
             Alert.alert(
                 'Select Member',
                 'Please select a member before assigning this item.'
@@ -212,10 +148,10 @@ export default function AssignInventoryItemScreen() {
             return;
         }
 
-        if (numericQuantity < 1) {
+        if (!Number.isSafeInteger(numericQuantity) || numericQuantity < 1) {
             Alert.alert(
                 'Invalid Quantity',
-                'Quantity must be at least 1.'
+                'Enter a positive whole-number quantity.'
             );
             return;
         }
@@ -234,60 +170,18 @@ export default function AssignInventoryItemScreen() {
             return;
         }
 
+        if (mutationLock.current || !focused) return;
+        mutationLock.current = true;
+        let succeeded = false;
         try {
             setSubmitting(true);
-
-            if (!BACKEND_URL) {
-                throw new Error(
-                    'EXPO_PUBLIC_BACKEND_URL is not configured.'
-                );
-            }
-
-            const authHeaders = await getAuthHeaders(true);
-
-            const response = await fetch(
-                `${BACKEND_URL}/api/inventory/${item.item_id}/assign`,
-                {
-                    method: 'POST',
-                    headers: authHeaders,
-                    body: JSON.stringify({
-                        user_id:
-                            selectedMember.user_id,
-                        quantity:
-                            numericQuantity,
-                        assigned_date:
-                            new Date()
-                                .toISOString()
-                                .split('T')[0],
-                        remarks:
-                            remarks.trim() || null,
-                    }),
-                }
-            );
-
-            const responseText =
-                await response.text();
-
-            let responseData: any = null;
-
-            try {
-                responseData =
-                    responseText
-                        ? JSON.parse(
-                            responseText
-                        )
-                        : null;
-            } catch {
-                responseData = null;
-            }
-
-            if (!response.ok) {
-                throw new Error(
-                    responseData?.detail ||
-                    responseText ||
-                    `Assignment failed (${response.status}).`
-                );
-            }
+            await api.post(`/inventory/${encodeURIComponent(item.item_id)}/assign`, {
+                user_id: selectedMember.user_id,
+                quantity: numericQuantity,
+                assigned_date: new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10),
+                remarks: remarks.trim() || null,
+            });
+            succeeded = true;
 
             Alert.alert(
                 'Assignment Successful',
@@ -311,20 +205,25 @@ export default function AssignInventoryItemScreen() {
             Alert.alert(
                 'Unable to Assign',
                 err?.message ||
-                'Failed to assign inventory item.'
+                'Failed to assign inventory item. Verify assignment history before retrying.'
             );
         } finally {
-            setSubmitting(false);
+            if (!succeeded) {
+                await loadData();
+                mutationLock.current = false;
+                setSubmitting(false);
+            }
         }
     };
 
-    if (!canManageInventory) {
+    if (!authLoading && !canManageInventory) {
         return (
             <View style={styles.centerContainer}>
+                {focused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <MaterialCommunityIcons
                     name="lock-outline"
                     size={54}
-                    color="#6C4DFF"
+                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                 />
 
                 <Text style={styles.errorTitle}>
@@ -347,12 +246,13 @@ export default function AssignInventoryItemScreen() {
         );
     }
 
-    if (loading) {
+    if (authLoading || loading) {
         return (
             <View style={styles.centerContainer}>
+                {focused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <ActivityIndicator
                     size="large"
-                    color="#6C4DFF"
+                    color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                 />
 
                 <Text style={styles.loadingText}>
@@ -365,6 +265,7 @@ export default function AssignInventoryItemScreen() {
     if (error || !item) {
         return (
             <View style={styles.centerContainer}>
+                {focused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
                 <MaterialCommunityIcons
                     name="alert-circle-outline"
                     size={52}
@@ -394,13 +295,14 @@ export default function AssignInventoryItemScreen() {
 
     return (
         <View style={styles.container}>
+            {focused && <StatusBar style="light" />}
             {/* Header */}
             <LinearGradient
                 colors={[
                     '#6C4DFF',
                     '#8B6FFF',
                 ]}
-                style={styles.header}
+                style={[styles.header, { paddingTop: insets.top + 12 }]}
             >
                 <View style={styles.headerRow}>
                     <TouchableOpacity
@@ -465,7 +367,7 @@ export default function AssignInventoryItemScreen() {
                                     : 'package-variant-closed'
                             }
                             size={30}
-                            color="#6C4DFF"
+                            color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                         />
                     </View>
 
@@ -557,7 +459,7 @@ export default function AssignInventoryItemScreen() {
                         <Ionicons
                             name="search-outline"
                             size={20}
-                            color="#888"
+                            color={(darkMode ? '#B8B8C7' : "#888")}
                         />
 
                         <TextInput
@@ -566,7 +468,7 @@ export default function AssignInventoryItemScreen() {
                                 setSearch
                             }
                             placeholder="Search member..."
-                            placeholderTextColor="#999"
+                            placeholderTextColor={(darkMode ? '#A5A5B8' : "#999")}
                             style={
                                 styles.searchInput
                             }
@@ -582,7 +484,7 @@ export default function AssignInventoryItemScreen() {
                                     <Ionicons
                                         name="close-circle"
                                         size={19}
-                                        color="#aaa"
+                                        color={(darkMode ? '#B8B8C7' : "#aaa")}
                                     />
                                 </TouchableOpacity>
                             )}
@@ -603,7 +505,7 @@ export default function AssignInventoryItemScreen() {
                                 <Ionicons
                                     name="people-outline"
                                     size={34}
-                                    color="#aaa"
+                                    color={(darkMode ? '#B8B8C7' : "#aaa")}
                                 />
 
                                 <Text
@@ -747,19 +649,14 @@ export default function AssignInventoryItemScreen() {
                             <Ionicons
                                 name="remove"
                                 size={22}
-                                color="#6C4DFF"
+                                color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                             />
                         </TouchableOpacity>
 
                         <TextInput
                             value={quantity}
                             onChangeText={(value) =>
-                                setQuantity(
-                                    value.replace(
-                                        /[^0-9]/g,
-                                        ''
-                                    )
-                                )
+                                setQuantity(value)
                             }
                             keyboardType="number-pad"
                             style={
@@ -787,7 +684,7 @@ export default function AssignInventoryItemScreen() {
                             <Ionicons
                                 name="add"
                                 size={22}
-                                color="#6C4DFF"
+                                color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                             />
                         </TouchableOpacity>
                     </View>
@@ -832,7 +729,7 @@ export default function AssignInventoryItemScreen() {
                             setRemarks
                         }
                         placeholder="Add any notes about this assignment..."
-                        placeholderTextColor="#999"
+                        placeholderTextColor={(darkMode ? '#A5A5B8' : "#999")}
                         multiline
                         numberOfLines={4}
                         textAlignVertical="top"
@@ -937,10 +834,10 @@ export default function AssignInventoryItemScreen() {
     );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (darkMode: boolean) => StyleSheet.create({
     container: {
         flex: 1,
-        backgroundColor: '#F7F7FB',
+        backgroundColor: (darkMode ? '#101018' : '#F7F7FB'),
     },
 
     header: {
@@ -990,20 +887,20 @@ const styles = StyleSheet.create({
     },
 
     itemCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 17,
         padding: 15,
         flexDirection: 'row',
         alignItems: 'center',
         marginBottom: 12,
-        elevation: 2,
+        elevation: darkMode ? 0 : 2,
     },
 
     itemIconContainer: {
         width: 55,
         height: 55,
         borderRadius: 15,
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         alignItems: 'center',
         justifyContent: 'center',
     },
@@ -1016,17 +913,17 @@ const styles = StyleSheet.create({
     itemName: {
         fontSize: 17,
         fontWeight: '800',
-        color: '#222',
+        color: (darkMode ? '#FFFFFF' : '#222'),
     },
 
     itemCategory: {
         fontSize: 12,
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         marginTop: 4,
     },
 
     stockCard: {
-        backgroundColor: '#EAF9F0',
+        backgroundColor: (darkMode ? '#16382B' : '#EAF9F0'),
         borderRadius: 16,
         padding: 16,
         flexDirection: 'row',
@@ -1037,13 +934,13 @@ const styles = StyleSheet.create({
 
     stockLabel: {
         fontSize: 12,
-        color: '#4D7861',
+        color: (darkMode ? '#86EFAC' : '#4D7861'),
         fontWeight: '600',
     },
 
     stockValue: {
         fontSize: 27,
-        color: '#18864B',
+        color: (darkMode ? '#86EFAC' : '#18864B'),
         fontWeight: '900',
         marginTop: 2,
     },
@@ -1052,7 +949,7 @@ const styles = StyleSheet.create({
         width: 48,
         height: 48,
         borderRadius: 14,
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         alignItems: 'center',
         justifyContent: 'center',
     },
@@ -1064,19 +961,19 @@ const styles = StyleSheet.create({
     sectionTitle: {
         fontSize: 16,
         fontWeight: '800',
-        color: '#222',
+        color: (darkMode ? '#FFFFFF' : '#222'),
         marginBottom: 10,
     },
 
     optionalText: {
-        color: '#999',
+        color: (darkMode ? '#B8B8C7' : '#999'),
         fontSize: 12,
         fontWeight: '500',
     },
 
     searchContainer: {
         height: 50,
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 14,
         paddingHorizontal: 14,
         flexDirection: 'row',
@@ -1088,11 +985,11 @@ const styles = StyleSheet.create({
         flex: 1,
         marginHorizontal: 9,
         fontSize: 14,
-        color: '#222',
+        color: (darkMode ? '#FFFFFF' : '#222'),
     },
 
     membersCard: {
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 16,
         overflow: 'hidden',
     },
@@ -1103,24 +1000,24 @@ const styles = StyleSheet.create({
         flexDirection: 'row',
         alignItems: 'center',
         borderBottomWidth: 1,
-        borderBottomColor: '#F0F0F3',
+        borderBottomColor: (darkMode ? '#3A3A4A' : '#F0F0F3'),
     },
 
     memberRowSelected: {
-        backgroundColor: '#F5F2FF',
+        backgroundColor: (darkMode ? '#292440' : '#F5F2FF'),
     },
 
     memberAvatar: {
         width: 43,
         height: 43,
         borderRadius: 22,
-        backgroundColor: '#EAE5FF',
+        backgroundColor: (darkMode ? '#292440' : '#EAE5FF'),
         alignItems: 'center',
         justifyContent: 'center',
     },
 
     memberAvatarText: {
-        color: '#6C4DFF',
+        color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
         fontSize: 16,
         fontWeight: '800',
     },
@@ -1132,13 +1029,13 @@ const styles = StyleSheet.create({
 
     memberName: {
         fontSize: 14,
-        color: '#222',
+        color: (darkMode ? '#FFFFFF' : '#222'),
         fontWeight: '700',
     },
 
     memberRole: {
         fontSize: 11,
-        color: '#888',
+        color: (darkMode ? '#B8B8C7' : '#888'),
         marginTop: 3,
     },
 
@@ -1170,14 +1067,14 @@ const styles = StyleSheet.create({
     },
 
     emptyText: {
-        color: '#888',
+        color: (darkMode ? '#B8B8C7' : '#888'),
         fontSize: 13,
         marginTop: 8,
     },
 
     quantityCard: {
         height: 62,
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 16,
         flexDirection: 'row',
         alignItems: 'center',
@@ -1188,7 +1085,7 @@ const styles = StyleSheet.create({
         width: 44,
         height: 44,
         borderRadius: 13,
-        backgroundColor: '#F0EDFF',
+        backgroundColor: (darkMode ? '#292440' : '#F0EDFF'),
         alignItems: 'center',
         justifyContent: 'center',
     },
@@ -1197,27 +1094,27 @@ const styles = StyleSheet.create({
         width: 80,
         fontSize: 21,
         fontWeight: '800',
-        color: '#222',
+        color: (darkMode ? '#FFFFFF' : '#222'),
         marginHorizontal: 10,
     },
 
     helperText: {
-        color: '#888',
+        color: (darkMode ? '#B8B8C7' : '#888'),
         fontSize: 11,
         marginTop: 6,
     },
 
     remarksInput: {
         minHeight: 105,
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         borderRadius: 15,
         padding: 14,
         fontSize: 13,
-        color: '#333',
+        color: (darkMode ? '#FFFFFF' : '#333'),
     },
 
     summaryCard: {
-        backgroundColor: '#EAF9F0',
+        backgroundColor: (darkMode ? '#16382B' : '#EAF9F0'),
         borderRadius: 16,
         padding: 14,
         flexDirection: 'row',
@@ -1229,7 +1126,7 @@ const styles = StyleSheet.create({
         width: 43,
         height: 43,
         borderRadius: 13,
-        backgroundColor: '#fff',
+        backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
         alignItems: 'center',
         justifyContent: 'center',
     },
@@ -1240,13 +1137,13 @@ const styles = StyleSheet.create({
     },
 
     summaryTitle: {
-        color: '#18864B',
+        color: (darkMode ? '#86EFAC' : '#18864B'),
         fontSize: 13,
         fontWeight: '800',
     },
 
     summaryText: {
-        color: '#47705A',
+        color: (darkMode ? '#86EFAC' : '#47705A'),
         fontSize: 12,
         marginTop: 3,
     },
@@ -1273,7 +1170,7 @@ const styles = StyleSheet.create({
 
     centerContainer: {
         flex: 1,
-        backgroundColor: '#F7F7FB',
+        backgroundColor: (darkMode ? '#101018' : '#F7F7FB'),
         alignItems: 'center',
         justifyContent: 'center',
         padding: 30,
@@ -1281,19 +1178,19 @@ const styles = StyleSheet.create({
 
     loadingText: {
         marginTop: 12,
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         fontSize: 14,
     },
 
     errorTitle: {
         fontSize: 18,
         fontWeight: '800',
-        color: '#222',
+        color: (darkMode ? '#FFFFFF' : '#222'),
         marginTop: 14,
     },
 
     errorText: {
-        color: '#777',
+        color: (darkMode ? '#B8B8C7' : '#777'),
         textAlign: 'center',
         marginTop: 7,
         lineHeight: 19,

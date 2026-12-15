@@ -1,3 +1,6 @@
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useIsFocused } from "@react-navigation/native";
+import { StatusBar } from "expo-status-bar";
 import React, { useCallback, useMemo, useState } from 'react';
 import {
   View,
@@ -44,8 +47,12 @@ type UniformCatalogItem = {
 type FilterType = 'All' | 'Active' | 'Low Stock' | 'Assigned';
 
 export default function UniformsScreen() {
+
   const router = useRouter();
-  const { theme } = useTheme();
+  const insets = useSafeAreaInsets();
+  const focused = useIsFocused();
+  const { theme, darkMode } = useTheme();
+  const styles = makeStyles(darkMode);
 
   const { user, hasPermission } = useAuth();
 
@@ -176,9 +183,6 @@ export default function UniformsScreen() {
 
       const stats = item.stats || {};
 
-      const total =
-        Number(stats.total || 0);
-
       const available =
         Number(stats.available || 0);
 
@@ -270,15 +274,15 @@ export default function UniformsScreen() {
     if (available <= 5) {
       return {
         label: 'LOW STOCK',
-        background: '#FFF3E2',
-        text: '#F59E0B',
+        background: (darkMode ? '#3B2D16' : '#FFF3E2'),
+        text: (darkMode ? '#FCD34D' : '#F59E0B'),
       };
     }
 
     return {
       label: 'ACTIVE',
-      background: '#E8FFF0',
-      text: '#22B866',
+      background: (darkMode ? '#16382B' : '#E8FFF0'),
+      text: (darkMode ? '#86EFAC' : '#22B866'),
     };
   };
 
@@ -289,17 +293,18 @@ export default function UniformsScreen() {
   if (loading) {
     return (
       <View style={styles.loadingContainer}>
+        {focused && <StatusBar style={darkMode ? 'light' : 'dark'} />}
         <View style={styles.loadingIcon}>
           <Ionicons
             name="shirt-outline"
             size={34}
-            color="#6C4DFF"
+            color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
           />
         </View>
 
         <ActivityIndicator
           size="small"
-          color="#6C4DFF"
+          color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
           style={{ marginTop: 18 }}
         />
 
@@ -323,7 +328,7 @@ export default function UniformsScreen() {
             <Ionicons
               name="alert-circle-outline"
               size={38}
-              color="#FF4D4F"
+              color={(darkMode ? '#FDA4AF' : "#FF4D4F")}
             />
           </View>
 
@@ -360,7 +365,7 @@ export default function UniformsScreen() {
             refreshing={refreshing}
             onRefresh={onRefresh}
             colors={['#5B3DF5']}
-            tintColor="#5B3DF5"
+            tintColor={(darkMode ? '#B5A8FF' : "#5B3DF5")}
           />
         }
         contentContainerStyle={
@@ -385,8 +390,9 @@ export default function UniformsScreen() {
             x: 1,
             y: 1,
           }}
-          style={styles.header}
+          style={[styles.header, { paddingTop: insets.top + 16 }]}
         >
+          {focused && <StatusBar style="light" />}
 
           <View style={styles.headerTop}>
 
@@ -455,7 +461,7 @@ export default function UniformsScreen() {
             <Ionicons
               name="chevron-forward"
               size={22}
-              color="#6C4DFF"
+              color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
             />
           </TouchableOpacity>
         )}
@@ -471,14 +477,14 @@ export default function UniformsScreen() {
             <Ionicons
               name="search"
               size={22}
-              color="#999"
+              color={(darkMode ? '#B8B8C7' : "#999")}
             />
 
             <TextInput
               value={search}
               onChangeText={setSearch}
               placeholder="Search uniforms..."
-              placeholderTextColor="#999"
+              placeholderTextColor={(darkMode ? '#A5A5B8' : "#999")}
               style={styles.searchInput}
               returnKeyType="search"
             />
@@ -492,7 +498,7 @@ export default function UniformsScreen() {
                 <Ionicons
                   name="close-circle"
                   size={20}
-                  color="#AAA"
+                  color={(darkMode ? '#B8B8C7' : "#AAA")}
                 />
               </TouchableOpacity>
             )}
@@ -561,16 +567,16 @@ export default function UniformsScreen() {
         <View style={styles.statsContainer}>
 
           <View style={styles.statCard}>
-            <View style={[styles.statIcon, { backgroundColor: '#EEE7FF' }]}>
-              <Ionicons name="shirt-outline" size={22} color="#6C4DFF" />
+            <View style={[styles.statIcon, { backgroundColor: (darkMode ? '#292440' : '#EEE7FF') }]}>
+              <Ionicons name="shirt-outline" size={22} color={(darkMode ? '#B5A8FF' : "#6C4DFF")} />
             </View>
             <Text style={styles.statValue}>{uniforms.length}</Text>
             <Text style={styles.statLabel}>Catalogue</Text>
           </View>
 
           <View style={styles.statCard}>
-            <View style={[styles.statIcon, { backgroundColor: '#E9FFF2' }]}>
-              <Ionicons name="checkmark-circle-outline" size={22} color="#22B866" />
+            <View style={[styles.statIcon, { backgroundColor: (darkMode ? '#16382B' : '#E9FFF2') }]}>
+              <Ionicons name="checkmark-circle-outline" size={22} color={(darkMode ? '#86EFAC' : "#22B866")} />
             </View>
             <Text style={styles.statValue}>
               {uniforms.filter((item) => item.active !== false).length}
@@ -579,8 +585,8 @@ export default function UniformsScreen() {
           </View>
 
           <View style={styles.statCard}>
-            <View style={[styles.statIcon, { backgroundColor: '#EAF3FF' }]}>
-              <Ionicons name="cube-outline" size={22} color="#2878D8" />
+            <View style={[styles.statIcon, { backgroundColor: (darkMode ? '#1C304C' : '#EAF3FF') }]}>
+              <Ionicons name="cube-outline" size={22} color={(darkMode ? '#93C5FD' : "#2878D8")} />
             </View>
             <Text style={styles.statValue}>
               {uniforms.reduce((sum, item) => sum + Number(item.stats?.available || 0), 0)}
@@ -589,8 +595,8 @@ export default function UniformsScreen() {
           </View>
 
           <View style={styles.statCard}>
-            <View style={[styles.statIcon, { backgroundColor: '#FFF4E4' }]}>
-              <Ionicons name="person-outline" size={22} color="#F59E0B" />
+            <View style={[styles.statIcon, { backgroundColor: (darkMode ? '#3B2D16' : '#FFF4E4') }]}>
+              <Ionicons name="person-outline" size={22} color={(darkMode ? '#FCD34D' : "#F59E0B")} />
             </View>
             <Text style={styles.statValue}>
               {uniforms.reduce((sum, item) => sum + Number(item.stats?.assigned || 0), 0)}
@@ -640,7 +646,7 @@ export default function UniformsScreen() {
               <Ionicons
                 name="shirt-outline"
                 size={38}
-                color="#6C4DFF"
+                color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
               />
             </View>
 
@@ -721,7 +727,7 @@ export default function UniformsScreen() {
                     <Ionicons
                       name="shirt-outline"
                       size={42}
-                      color="#6C4DFF"
+                      color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                     />
                   </View>
                 )}
@@ -795,7 +801,7 @@ export default function UniformsScreen() {
                         styles.smallStatValue,
                         {
                           color:
-                            '#2878D8',
+                            (darkMode ? '#93C5FD' : '#2878D8'),
                         },
                       ]}
                     >
@@ -821,7 +827,7 @@ export default function UniformsScreen() {
                         styles.smallStatValue,
                         {
                           color:
-                            '#22B866',
+                            (darkMode ? '#86EFAC' : '#22B866'),
                         },
                       ]}
                     >
@@ -847,7 +853,7 @@ export default function UniformsScreen() {
                         styles.smallStatValue,
                         {
                           color:
-                            '#F59E0B',
+                            (darkMode ? '#FCD34D' : '#F59E0B'),
                         },
                       ]}
                     >
@@ -873,7 +879,7 @@ export default function UniformsScreen() {
                         styles.smallStatValue,
                         {
                           color:
-                            '#FF4D4F',
+                            (darkMode ? '#FDA4AF' : '#FF4D4F'),
                         },
                       ]}
                     >
@@ -899,7 +905,7 @@ export default function UniformsScreen() {
                 <Ionicons
                   name="chevron-forward"
                   size={25}
-                  color="#6C4DFF"
+                  color={(darkMode ? '#B5A8FF' : "#6C4DFF")}
                 />
 
               </View>
@@ -925,11 +931,11 @@ export default function UniformsScreen() {
    STYLES
 ========================================================= */
 
-const styles = StyleSheet.create({
+const makeStyles = (darkMode: boolean) => StyleSheet.create({
 
   container: {
     flex: 1,
-    backgroundColor: '#F6F4FF',
+    backgroundColor: (darkMode ? '#101018' : '#F6F4FF'),
   },
 
   scrollContent: {
@@ -986,16 +992,16 @@ const styles = StyleSheet.create({
   addUniformButton: {
     marginHorizontal: 20,
     marginTop: 14,
-    backgroundColor: '#fff',
+    backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
     borderRadius: 20,
     padding: 14,
     flexDirection: 'row',
     alignItems: 'center',
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.06,
+    shadowOpacity: darkMode ? 0 : 0.06,
     shadowRadius: 8,
-    elevation: 3,
+    elevation: darkMode ? 0 : 3,
   },
 
   addUniformIcon: {
@@ -1011,12 +1017,12 @@ const styles = StyleSheet.create({
   addUniformTitle: {
     fontSize: 16,
     fontWeight: '800',
-    color: '#16162E',
+    color: (darkMode ? '#FFFFFF' : '#16162E'),
   },
 
   addUniformSubtitle: {
     fontSize: 12,
-    color: '#777',
+    color: (darkMode ? '#B8B8C7' : '#777'),
     marginTop: 3,
   },
 
@@ -1033,16 +1039,16 @@ const styles = StyleSheet.create({
   statCard: {
     flex: 1,
     minHeight: 104,
-    backgroundColor: '#fff',
+    backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
     borderRadius: 18,
     paddingVertical: 11,
     alignItems: 'center',
     justifyContent: 'center',
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.05,
+    shadowOpacity: darkMode ? 0 : 0.05,
     shadowRadius: 7,
-    elevation: 2,
+    elevation: darkMode ? 0 : 2,
   },
 
   statIcon: {
@@ -1057,13 +1063,13 @@ const styles = StyleSheet.create({
     marginTop: 5,
     fontSize: 18,
     fontWeight: '800',
-    color: '#16162E',
+    color: (darkMode ? '#FFFFFF' : '#16162E'),
   },
 
   statLabel: {
     marginTop: 1,
     fontSize: 9.5,
-    color: '#666',
+    color: (darkMode ? '#B8B8C7' : '#666'),
     fontWeight: '600',
   },
 
@@ -1083,7 +1089,7 @@ const styles = StyleSheet.create({
 
     height: 58,
 
-    backgroundColor: '#fff',
+    backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
 
     borderRadius: 20,
 
@@ -1097,17 +1103,17 @@ const styles = StyleSheet.create({
       width: 0,
       height: 4,
     },
-    shadowOpacity: 0.07,
+    shadowOpacity: darkMode ? 0 : 0.07,
     shadowRadius: 8,
 
-    elevation: 4,
+    elevation: darkMode ? 0 : 4,
   },
 
   searchInput: {
     flex: 1,
     marginLeft: 10,
 
-    color: '#16162E',
+    color: (darkMode ? '#FFFFFF' : '#16162E'),
     fontSize: 15,
   },
 
@@ -1126,7 +1132,7 @@ const styles = StyleSheet.create({
 
     borderRadius: 22,
 
-    backgroundColor: '#fff',
+    backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
 
     justifyContent: 'center',
     alignItems: 'center',
@@ -1134,7 +1140,7 @@ const styles = StyleSheet.create({
     marginRight: 10,
 
     borderWidth: 1,
-    borderColor: '#ECE8F7',
+    borderColor: (darkMode ? '#3A3A4A' : '#ECE8F7'),
   },
 
   filterChipActive: {
@@ -1143,7 +1149,7 @@ const styles = StyleSheet.create({
   },
 
   filterChipText: {
-    color: '#30304A',
+    color: (darkMode ? '#FFFFFF' : '#30304A'),
     fontSize: 13.5,
     fontWeight: '600',
   },
@@ -1168,17 +1174,17 @@ const styles = StyleSheet.create({
   resultTitle: {
     fontSize: 22,
     fontWeight: '800',
-    color: '#16162E',
+    color: (darkMode ? '#FFFFFF' : '#16162E'),
   },
 
   resultSubtitle: {
     fontSize: 13,
-    color: '#777',
+    color: (darkMode ? '#B8B8C7' : '#777'),
     marginTop: 3,
   },
 
   searchResultText: {
-    color: '#6C4DFF',
+    color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
     fontSize: 12,
     fontWeight: '700',
   },
@@ -1190,7 +1196,7 @@ const styles = StyleSheet.create({
     marginHorizontal: 20,
     marginTop: 12,
 
-    backgroundColor: '#fff',
+    backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
 
     borderRadius: 23,
 
@@ -1204,10 +1210,10 @@ const styles = StyleSheet.create({
       width: 0,
       height: 4,
     },
-    shadowOpacity: 0.06,
+    shadowOpacity: darkMode ? 0 : 0.06,
     shadowRadius: 8,
 
-    elevation: 3,
+    elevation: darkMode ? 0 : 3,
   },
 
   imageContainer: {
@@ -1216,7 +1222,7 @@ const styles = StyleSheet.create({
 
     borderRadius: 17,
 
-    backgroundColor: '#F1EDFF',
+    backgroundColor: (darkMode ? '#292440' : '#F1EDFF'),
 
     justifyContent: 'center',
     alignItems: 'center',
@@ -1258,7 +1264,7 @@ const styles = StyleSheet.create({
     fontSize: 17,
     fontWeight: '800',
 
-    color: '#16162E',
+    color: (darkMode ? '#FFFFFF' : '#16162E'),
 
     marginRight: 7,
   },
@@ -1276,7 +1282,7 @@ const styles = StyleSheet.create({
   },
 
   uniformDescription: {
-    color: '#777',
+    color: (darkMode ? '#B8B8C7' : '#777'),
 
     fontSize: 12.5,
 
@@ -1312,19 +1318,19 @@ const styles = StyleSheet.create({
   },
 
   totalStat: {
-    backgroundColor: '#EAF3FF',
+    backgroundColor: (darkMode ? '#1C304C' : '#EAF3FF'),
   },
 
   stockStat: {
-    backgroundColor: '#E9FFF2',
+    backgroundColor: (darkMode ? '#16382B' : '#E9FFF2'),
   },
 
   assignedStat: {
-    backgroundColor: '#FFF4E4',
+    backgroundColor: (darkMode ? '#3B2D16' : '#FFF4E4'),
   },
 
   notUsableStat: {
-    backgroundColor: '#FFEAEA',
+    backgroundColor: (darkMode ? '#3B2028' : '#FFEAEA'),
   },
 
   smallStatValue: {
@@ -1334,7 +1340,7 @@ const styles = StyleSheet.create({
 
   smallStatLabel: {
     fontSize: 8.5,
-    color: '#666',
+    color: (darkMode ? '#B8B8C7' : '#666'),
     marginTop: 1,
   },
 
@@ -1357,7 +1363,7 @@ const styles = StyleSheet.create({
     marginHorizontal: 20,
     marginTop: 25,
 
-    backgroundColor: '#fff',
+    backgroundColor: (darkMode ? '#1B1B27' : '#fff'),
 
     borderRadius: 24,
 
@@ -1371,10 +1377,10 @@ const styles = StyleSheet.create({
       width: 0,
       height: 4,
     },
-    shadowOpacity: 0.05,
+    shadowOpacity: darkMode ? 0 : 0.05,
     shadowRadius: 8,
 
-    elevation: 3,
+    elevation: darkMode ? 0 : 3,
   },
 
   emptyIcon: {
@@ -1383,7 +1389,7 @@ const styles = StyleSheet.create({
 
     borderRadius: 24,
 
-    backgroundColor: '#EEE7FF',
+    backgroundColor: (darkMode ? '#292440' : '#EEE7FF'),
 
     justifyContent: 'center',
     alignItems: 'center',
@@ -1392,13 +1398,13 @@ const styles = StyleSheet.create({
   emptyTitle: {
     fontSize: 19,
     fontWeight: '800',
-    color: '#16162E',
+    color: (darkMode ? '#FFFFFF' : '#16162E'),
 
     marginTop: 15,
   },
 
   emptyMessage: {
-    color: '#777',
+    color: (darkMode ? '#B8B8C7' : '#777'),
     fontSize: 13,
 
     marginTop: 6,
@@ -1412,7 +1418,7 @@ const styles = StyleSheet.create({
   loadingContainer: {
     flex: 1,
 
-    backgroundColor: '#F6F4FF',
+    backgroundColor: (darkMode ? '#101018' : '#F6F4FF'),
 
     justifyContent: 'center',
     alignItems: 'center',
@@ -1424,7 +1430,7 @@ const styles = StyleSheet.create({
 
     borderRadius: 25,
 
-    backgroundColor: '#EEE7FF',
+    backgroundColor: (darkMode ? '#292440' : '#EEE7FF'),
 
     justifyContent: 'center',
     alignItems: 'center',
@@ -1433,7 +1439,7 @@ const styles = StyleSheet.create({
   loadingText: {
     marginTop: 12,
 
-    color: '#6C4DFF',
+    color: (darkMode ? '#B5A8FF' : '#6C4DFF'),
 
     fontSize: 15,
 
@@ -1458,7 +1464,7 @@ const styles = StyleSheet.create({
 
     borderRadius: 25,
 
-    backgroundColor: '#FFEAEA',
+    backgroundColor: (darkMode ? '#3B2028' : '#FFEAEA'),
 
     justifyContent: 'center',
     alignItems: 'center',
@@ -1471,7 +1477,7 @@ const styles = StyleSheet.create({
 
     fontWeight: '800',
 
-    color: '#16162E',
+    color: (darkMode ? '#FFFFFF' : '#16162E'),
   },
 
   errorMessage: {
@@ -1479,7 +1485,7 @@ const styles = StyleSheet.create({
 
     fontSize: 13,
 
-    color: '#777',
+    color: (darkMode ? '#B8B8C7' : '#777'),
 
     textAlign: 'center',
 

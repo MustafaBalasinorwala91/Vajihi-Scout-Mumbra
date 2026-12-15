@@ -12,7 +12,8 @@ from fastapi.responses import FileResponse, StreamingResponse
 from exports.attendance_export import generate_attendance_excel
 from exports.fees_export import generate_fees_excel
 import smtplib
-import socket
+import ssl
+import asyncio
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from dotenv import load_dotenv
@@ -30,7 +31,9 @@ from pymongo.errors import DuplicateKeyError
 from datetime import datetime, timezone, timedelta
 import bcrypt
 import requests
-import random
+import secrets
+import re
+import hmac
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -559,7 +562,7 @@ class CreateInventoryItemRequest(BaseModel):
     description: Optional[str] = None
     images: List[str] = Field(default_factory=list)
 
-    total_quantity: int = Field(default=0, ge=0)
+    total_quantity: int = Field(default=0, ge=0, strict=True)
     condition: str = "good"
 
 
@@ -572,6 +575,7 @@ class UpdateInventoryItemRequest(BaseModel):
     total_quantity: Optional[int] = Field(
         default=None,
         ge=0,
+        strict=True,
     )
 
     condition: Optional[str] = None
@@ -594,7 +598,7 @@ class InventoryAssignment(BaseModel):
 
 class AssignInventoryItemRequest(BaseModel):
     user_id: str
-    quantity: int = Field(default=1, ge=1)
+    quantity: int = Field(default=1, ge=1, strict=True)
     assigned_date: str
     remarks: Optional[str] = None
 
@@ -875,55 +879,65 @@ async def cleanup_old_notifications():
     )
     logger.info(f"Deleted {result.deleted_count} old notifications")
 
-
-class IPv4SMTP_SSL(smtplib.SMTP_SSL):
-    def _get_socket(self, host, port, timeout):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        sock.connect((socket.gethostbyname(host), port))
-        return self.context.wrap_socket(sock, server_hostname=host)
-
-
 async def send_email(
     to_email: str,
     subject: str,
     body: str,
+    html: Optional[str] = None,
 ):
-    try:
-        smtp_email = os.getenv("SMTP_EMAIL")
-        smtp_password = os.getenv("SMTP_PASSWORD")
-        message = MIMEMultipart()
+    def deliver():
+        smtp_email = (os.getenv("SMTP_EMAIL") or "").strip()
+        smtp_password = "".join(
+            (os.getenv("SMTP_PASSWORD") or "").split()
+        )
+
+        if not smtp_email or not smtp_password:
+            raise ValueError("SMTP configuration missing")
+
+        message = MIMEMultipart("alternative")
         message["From"] = smtp_email
         message["To"] = to_email
         message["Subject"] = subject
-        message.attach(MIMEText(body, "plain"))
-        server = IPv4SMTP_SSL("smtp.gmail.com", 465, timeout=20)
-        server.login(smtp_email, smtp_password)
-        server.send_message(message)
-        server.quit()
-        return True
-    except Exception as e:
-        logger.error(f"Email failed: {e}")
-        return False
+        message.attach(MIMEText(body, "plain", "utf-8"))
+        if html:
+            message.attach(MIMEText(html, "html", "utf-8"))
 
+        with smtplib.SMTP(
+            "smtp.gmail.com",
+            587,
+            timeout=20,
+        ) as server:
+            server.ehlo()
+            server.starttls(
+                context=ssl.create_default_context()
+            )
+            server.ehlo()
+            server.login(smtp_email, smtp_password)
+            refused = server.send_message(message)
+
+            if refused:
+                raise RuntimeError("Recipient refused")
+
+        return True
+
+    try:
+        return await asyncio.to_thread(deliver)
+    except Exception as e:
+        logger.error("Email delivery failed: %s", type(e).__name__)
+        return False
 
 async def send_reset_otp_email(
     recipient_email: str,
     otp: str,
 ):
-    subject = "Vajihi Scout Password Reset OTP"
-    body = f"""
-Your password reset OTP is:
-{otp}
-This OTP will expire in 10 minutes.
-If you did not request a password reset, please ignore this email.
-Vajihi Scout Mumbra
-"""
-    return await send_email(
-        recipient_email,
-        subject,
-        body,
-    )
+    subject = "Vajihi Scout Mumbra | Password Reset OTP"
+    body = f"Your verification code is {otp}. It expires in 10 minutes. Do not share it. If you did not request this, ignore this email.\nVajihi Scout Mumbra"
+    html = f"""<div style="font-family:Arial,sans-serif;max-width:520px;margin:auto;border:1px solid #ddd;border-radius:12px;overflow:hidden">
+    <div style="background:#2B145A;color:#F8D57E;padding:24px;text-align:center"><h2>Vajihi Scout Mumbra</h2></div>
+    <div style="padding:24px;color:#222"><h2>Password reset</h2><p>Your verification code is:</p>
+    <p style="font-size:32px;letter-spacing:8px;text-align:center;background:#f3f0ff;padding:20px;color:#2B145A"><strong>{otp}</strong></p>
+    <p>This code expires in 10 minutes. Never share it with anyone.</p><p>If you did not request a password reset, ignore this email.</p></div></div>"""
+    return await send_email(recipient_email, subject, body, html)
 
 
 # ============= AUTHENTICATION HELPERS =============
@@ -998,7 +1012,7 @@ async def require_permission(permission_name: str, current_user: User):
 
 # ============= AUTH ENDPOINTS =============
 @api_router.get("/auth/test-email")
-async def test_email():
+async def test_email(admin: User = Depends(require_admin)):
     success = await send_email(
         "vajihiscoutmumbra@gmail.com",
         "Vajihi Scout Test",
@@ -1187,7 +1201,7 @@ async def get_settings_preferences(
         },
     )
 
-    if not user_doc:
+    if user_doc is None:
         raise HTTPException(status_code=404, detail="User not found")
 
     return {
@@ -1226,92 +1240,119 @@ async def update_settings_preferences(
         },
     )
 
+    if updated_user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+
     return {
         "notifications_enabled": updated_user.get("notifications_enabled", True),
         "privacy_mode": updated_user.get("privacy_mode", True),
     }
 
 
+def reset_digest(code, salt):
+    key = os.environ.get("OTP_SECRET", "")
+    if len(key) < 32:
+        raise HTTPException(503, "Password recovery temporarily unavailable")
+    return hmac.new(key.encode(), f"{salt}:{code}".encode(), hashlib.sha256).hexdigest()
+
+
+async def reset_rate_limit(scope, limit, seconds):
+    # Atomic fixed-window counter; MongoDB _id enforces uniqueness.
+    now = datetime.now(timezone.utc)
+    bucket = int(now.timestamp()) // seconds
+    key = hashlib.sha256(f"{scope}:{seconds}:{bucket}".encode()).hexdigest()
+    try:
+        await db.password_reset_limits.update_one(
+            {"_id": key}, {"$inc": {"count": 1}, "$setOnInsert": {"expires_at": now + timedelta(seconds=seconds * 2)}}, upsert=True)
+    except DuplicateKeyError:
+        await db.password_reset_limits.update_one({"_id": key}, {"$inc": {"count": 1}})
+    doc = await db.password_reset_limits.find_one({"_id": key})
+    if not doc or doc["count"] > limit:
+        raise HTTPException(429, "Too many attempts. Please try again later.")
+
+
+async def reset_user(username):
+    if not re.fullmatch(r"[0-9]{8}", username):
+        raise HTTPException(400, "Enter an 8-digit ITS number")
+    return await db.users.find_one({"username": username})
+
+
 @api_router.post("/auth/send-reset-otp")
-async def send_reset_otp(data: SendOTPRequest):
-    user = await db.users.find_one({"username": data.username})
-    if not user:
-        raise HTTPException(status_code=404, detail="Invalid username or OTP")
-    email = user.get("email_id")
-    if not email:
-        raise HTTPException(status_code=400, detail="Email not found for this account")
-    otp = str(random.randint(100000, 999999))
-    expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
-    await db.password_reset_otps.delete_many({"user_id": user["user_id"]})
-    await db.password_reset_otps.insert_one(
-        {
-            "user_id": user["user_id"],
-            "email": email,
-            "otp": otp,
-            "expires_at": expires_at,
-            "created_at": datetime.now(timezone.utc),
-        }
-    )
-    email_sent = await send_reset_otp_email(
-        email,
-        otp,
-    )
-    if not email_sent:
-        raise HTTPException(status_code=500, detail="Failed to send OTP email")
-    return {"message": "OTP sent successfully"}
+async def send_reset_otp(data: SendOTPRequest, request: Request):
+    user = await reset_user(data.username)
+    await reset_rate_limit("send-ip:" + (request.client.host if request.client else "unknown"), 20, 3600)
+    await reset_rate_limit("send-account:" + data.username, 5, 3600)
+    if not user or not user.get("email_id"):
+        return {"message": "If the account has a registered email, an OTP will be sent."}
+    now = datetime.now(timezone.utc)
+    otp = f"{secrets.randbelow(1000000):06d}"
+    salt = secrets.token_hex(16)
+    digest = reset_digest(otp, salt)
+    key = "secure:" + user["user_id"]
+    doc = {"_id": key, "user_id": user["user_id"], "salt": salt, "digest": digest,
+           "email": user["email_id"], "password_snapshot": user["password_hash"],
+           "attempts": 0, "verified": False, "ready": False,
+           "expires_at": now + timedelta(minutes=10), "next_send": now + timedelta(seconds=60)}
+    try:
+        await db.password_reset_otps.replace_one({"_id": key, "next_send": {"$lte": now}}, doc, upsert=True)
+    except DuplicateKeyError:
+        raise HTTPException(429, "Please wait 60 seconds before requesting another OTP")
+    if not await send_reset_otp_email(user["email_id"], otp):
+        await db.password_reset_otps.delete_one({"_id": key, "salt": salt})
+        raise HTTPException(503, "Unable to send OTP. Please try again later.")
+    await db.password_reset_otps.update_one({"_id": key, "salt": salt}, {"$set": {"ready": True}})
+    return {"message": "If the account has a registered email, an OTP will be sent."}
+
+
+async def check_reset_code(data, request, require_verified=False):
+    user = await reset_user(data.username)
+    await reset_rate_limit("check-ip:" + (request.client.host if request.client else "unknown"), 100, 3600)
+    await reset_rate_limit("check-account:" + data.username, 30, 3600)
+    if not user or not re.fullmatch(r"[0-9]{6}", data.otp):
+        raise HTTPException(400, "Invalid or expired OTP")
+    query = {"_id": "secure:" + user["user_id"], "ready": True,
+             "expires_at": {"$gt": datetime.now(timezone.utc)}, "attempts": {"$lt": 5},
+             "email": user.get("email_id"), "password_snapshot": user["password_hash"]}
+    doc = await db.password_reset_otps.find_one(query)
+    if not doc:
+        raise HTTPException(400, "Invalid, expired or locked OTP. Request a new code.")
+    query["salt"] = doc["salt"]
+    if not hmac.compare_digest(doc["digest"], reset_digest(data.otp, doc["salt"])):
+        await db.password_reset_otps.update_one(query, {"$inc": {"attempts": 1}})
+        raise HTTPException(400, "Invalid OTP")
+    if require_verified and not doc["verified"]:
+        raise HTTPException(400, "Verify OTP first")
+    return user, query
 
 
 @api_router.post("/auth/verify-reset-otp")
-async def verify_reset_otp(data: VerifyOTPRequest):
-    user = await db.users.find_one({"username": data.username})
-    if not user:
-        raise HTTPException(status_code=404, detail="Invalid username or OTP")
-    otp_doc = await db.password_reset_otps.find_one(
-        {
-            "user_id": user["user_id"],
-            "otp": data.otp,
-        }
-    )
-    if not otp_doc:
-        raise HTTPException(status_code=400, detail="Invalid OTP")
-    expires_at = otp_doc["expires_at"]
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-    if expires_at < datetime.now(timezone.utc):
-        raise HTTPException(status_code=400, detail="OTP expired")
+async def verify_reset_otp(data: VerifyOTPRequest, request: Request):
+    user, query = await check_reset_code(data, request)
+    result = await db.password_reset_otps.update_one(query, {"$set": {"verified": True}})
+    if not result.matched_count:
+        raise HTTPException(400, "OTP expired or replaced")
     return {"verified": True, "message": "OTP verified successfully"}
 
 
 @api_router.post("/auth/reset-password-with-otp")
-async def reset_password_with_otp(data: CompleteResetPasswordRequest):
-    user = await db.users.find_one({"username": data.username})
-    if data.new_password.strip() == "":
-        raise HTTPException(status_code=400, detail="Password cannot be empty")
-    if not user:
-        raise HTTPException(status_code=404, detail="Invalid username or OTP")
-    otp_doc = await db.password_reset_otps.find_one(
-        {
-            "user_id": user["user_id"],
-            "otp": data.otp,
-        }
-    )
-    if not otp_doc:
-        raise HTTPException(status_code=400, detail="Invalid OTP")
-    expires_at = otp_doc["expires_at"]
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-    if expires_at < datetime.now(timezone.utc):
-        raise HTTPException(status_code=400, detail="OTP expired")
-    if len(data.new_password) < 6:
-        raise HTTPException(
-            status_code=400, detail="Password must be at least 6 characters"
-        )
-    password_hash = hash_password(data.new_password)
-    await db.users.update_one(
-        {"user_id": user["user_id"]}, {"$set": {"password_hash": password_hash}}
-    )
-    await db.user_sessions.delete_many({"user_id": user["user_id"]})
-    await db.password_reset_otps.delete_many({"user_id": user["user_id"]})
+async def reset_password_with_otp(data: CompleteResetPasswordRequest, request: Request):
+    password = data.new_password
+    if len(password.encode("utf-8")) > 72 or not re.fullmatch(r"(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])(?=.*[@$!%*?&]).{8,}", password):
+        raise HTTPException(400, "Use 8+ characters, uppercase, lowercase, number and special character (maximum 72 UTF-8 bytes)")
+    user, query = await check_reset_code(data, request, require_verified=True)
+    password_hash = await asyncio.to_thread(hash_password, password)
+    async def operation(session):
+        query["expires_at"] = {"$gt": datetime.now(timezone.utc)}
+        query["verified"] = True
+        consumed = await db.password_reset_otps.delete_one(query, session=session)
+        if not consumed.deleted_count:
+            raise HTTPException(400, "OTP expired or already used")
+        result = await db.users.update_one({"_id": user["_id"], "password_hash": user["password_hash"], "email_id": user.get("email_id"), "username": data.username}, {"$set": {"password_hash": password_hash}}, session=session)
+        if not result.matched_count:
+            raise HTTPException(409, "Account changed. Request a new OTP.")
+        await db.user_sessions.delete_many({"user_id": user["user_id"]}, session=session)
+    async with await client.start_session() as session:
+        await session.with_transaction(operation)
     return {"message": "Password reset successfully"}
 
 
@@ -1687,7 +1728,9 @@ def validate_attendance_items(records, id_field):
     ids = [getattr(r, id_field) for r in records]
     if not ids or len(ids) > 999 or len(set(ids)) != len(ids):
         raise HTTPException(422, "Empty, oversized or duplicate attendance records")
-    if any(not i.strip() or len(i) > 200 for i in ids) or any(r.status not in ("present", "absent") for r in records):
+    if any(not i.strip() or len(i) > 200 for i in ids) or any(
+        r.status not in ("present", "absent") for r in records
+    ):
         raise HTTPException(422, "Invalid attendance record")
     return ids
 
@@ -1698,8 +1741,16 @@ async def mark_attendance(
 ):
     """Mark attendance (single member)"""
     await require_permission("attendance", current_user)
-    validate_attendance_input(attendance.attendance_type, attendance.date, attendance.event_name, [attendance], "user_id")
-    if not await db.users.find_one({"user_id": attendance.user_id, "role": {"$ne": "admin"}}):
+    validate_attendance_input(
+        attendance.attendance_type,
+        attendance.date,
+        attendance.event_name,
+        [attendance],
+        "user_id",
+    )
+    if not await db.users.find_one(
+        {"user_id": attendance.user_id, "role": {"$ne": "admin"}}
+    ):
         raise HTTPException(422, "Invalid member")
     existing = await db.attendance.find_one(
         {
@@ -1735,32 +1786,92 @@ async def mark_bulk_attendance(
     current_user: User = Depends(get_current_user),
 ):
     await require_permission("attendance", current_user)
-    validate_attendance_input(data.attendance_type, data.date, data.event_name, data.records, "user_id")
+    validate_attendance_input(
+        data.attendance_type, data.date, data.event_name, data.records, "user_id"
+    )
     if not data.event_name or not data.event_name.strip():
         raise HTTPException(422, "Event name required")
-    if data.submission_id is not None and (not data.submission_id.strip() or len(data.submission_id) > 128):
+    if data.submission_id is not None and (
+        not data.submission_id.strip() or len(data.submission_id) > 128
+    ):
         raise HTTPException(422, "Invalid submission ID")
     actor = current_user.user_id
-    key = hashlib.sha256(json.dumps([actor, data.submission_id or uuid.uuid4().hex]).encode()).hexdigest()
-    fingerprint = hashlib.sha256(json.dumps([data.attendance_type, data.date, data.event_name, sorted((r.user_id, r.status) for r in data.records)], ensure_ascii=False).encode()).hexdigest()
-    session = AttendanceSession(attendance_type=data.attendance_type, event_name=data.event_name, date=data.date, created_by=actor)
-    result = {"message": "Attendance saved successfully", "session_id": session.session_id, "saved_count": len(data.records)}
+    key = hashlib.sha256(
+        json.dumps([actor, data.submission_id or uuid.uuid4().hex]).encode()
+    ).hexdigest()
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            [
+                data.attendance_type,
+                data.date,
+                data.event_name,
+                sorted((r.user_id, r.status) for r in data.records),
+            ],
+            ensure_ascii=False,
+        ).encode()
+    ).hexdigest()
+    session = AttendanceSession(
+        attendance_type=data.attendance_type,
+        event_name=data.event_name,
+        date=data.date,
+        created_by=actor,
+    )
+    result = {
+        "message": "Attendance saved successfully",
+        "session_id": session.session_id,
+        "saved_count": len(data.records),
+    }
     ids = [r.user_id for r in data.records]
+
     async def save(tx):
         previous = await db.attendance_requests.find_one({"_id": key}, session=tx)
         if previous:
             if previous["fingerprint"] != fingerprint:
-                raise HTTPException(409, "Submission ID already used with different data")
+                raise HTTPException(
+                    409, "Submission ID already used with different data"
+                )
             return previous["result"], False
-        users = await db.users.find({"user_id": {"$in": ids}, "role": {"$ne": "admin"}}, session=tx).to_list(None)
+        users = await db.users.find(
+            {"user_id": {"$in": ids}, "role": {"$ne": "admin"}}, session=tx
+        ).to_list(None)
         if {u["user_id"] for u in users} != set(ids) or len(users) != len(ids):
             raise HTTPException(422, "Invalid member roster")
-        await db.attendance_requests.insert_one({"_id": key, "fingerprint": fingerprint, "result": result, "created_at": datetime.now(timezone.utc)}, session=tx)
+        await db.attendance_requests.insert_one(
+            {
+                "_id": key,
+                "fingerprint": fingerprint,
+                "result": result,
+                "created_at": datetime.now(timezone.utc),
+            },
+            session=tx,
+        )
         await db.attendance_sessions.insert_one(session.dict(), session=tx)
-        rows = [AttendanceRecord(session_id=session.session_id, user_id=r.user_id, attendance_type=data.attendance_type, event_name=data.event_name, date=data.date, status=r.status, marked_by=actor).dict() for r in data.records]
+        rows = [
+            AttendanceRecord(
+                session_id=session.session_id,
+                user_id=r.user_id,
+                attendance_type=data.attendance_type,
+                event_name=data.event_name,
+                date=data.date,
+                status=r.status,
+                marked_by=actor,
+            ).dict()
+            for r in data.records
+        ]
         await db.attendance.insert_many(rows, session=tx)
-        await db.notifications.insert_many([NotificationRecord(user_id=r.user_id, title="Attendance Updated", message=f"Your {data.attendance_type} attendance for {data.date} marked {r.status}").dict() for r in data.records], session=tx)
+        await db.notifications.insert_many(
+            [
+                NotificationRecord(
+                    user_id=r.user_id,
+                    title="Attendance Updated",
+                    message=f"Your {data.attendance_type} attendance for {data.date} marked {r.status}",
+                ).dict()
+                for r in data.records
+            ],
+            session=tx,
+        )
         return result, True
+
     try:
         async with await client.start_session() as tx:
             response, created = await tx.with_transaction(save)
@@ -1774,7 +1885,11 @@ async def mark_bulk_attendance(
             try:
                 user = await db.users.find_one({"user_id": record.user_id})
                 if user and user.get("expo_push_token"):
-                    await send_push_notification(user["expo_push_token"], "Attendance Updated", f"Your {data.attendance_type} attendance for {data.date} marked {record.status}")
+                    await send_push_notification(
+                        user["expo_push_token"],
+                        "Attendance Updated",
+                        f"Your {data.attendance_type} attendance for {data.date} marked {record.status}",
+                    )
             except Exception:
                 logger.warning("Attendance push notification failed")
     return response
@@ -1956,18 +2071,36 @@ async def delete_attendance_session(
     admin: User = Depends(require_admin),
 ):
     async def remove(tx):
-        session = await db.attendance_sessions.find_one({"session_id": session_id}, session=tx)
-        rows = await db.attendance.find({"session_id": session_id}, session=tx).to_list(None)
+        session = await db.attendance_sessions.find_one(
+            {"session_id": session_id}, session=tx
+        )
+        rows = await db.attendance.find({"session_id": session_id}, session=tx).to_list(
+            None
+        )
         if not session and not rows:
             raise HTTPException(404, "Attendance session not found")
         now = datetime.now(timezone.utc)
         audit_id = uuid.uuid4().hex
-        await db.attendance_audit.insert_one({"_id": audit_id, "action": "delete", "session_id": session_id, "actor": admin.user_id, "at": now, "session": session, "record_count": len(rows)}, session=tx)
+        await db.attendance_audit.insert_one(
+            {
+                "_id": audit_id,
+                "action": "delete",
+                "session_id": session_id,
+                "actor": admin.user_id,
+                "at": now,
+                "session": session,
+                "record_count": len(rows),
+            },
+            session=tx,
+        )
         if rows:
-            await db.attendance_deleted_records.insert_many([{"audit_id": audit_id, "record": row} for row in rows], session=tx)
+            await db.attendance_deleted_records.insert_many(
+                [{"audit_id": audit_id, "record": row} for row in rows], session=tx
+            )
         await db.attendance.delete_many({"session_id": session_id}, session=tx)
         await db.attendance_sessions.delete_one({"session_id": session_id}, session=tx)
         return {"message": "Attendance session deleted"}
+
     async with await client.start_session() as tx:
         return await tx.with_transaction(remove)
 
@@ -2068,21 +2201,49 @@ async def update_attendance_session(
 ):
     await require_permission("attendance", current_user)
     ids = validate_attendance_items(data.records, "attendance_id")
+
     async def update(tx):
-        session = await db.attendance_sessions.find_one({"session_id": session_id}, session=tx)
+        session = await db.attendance_sessions.find_one(
+            {"session_id": session_id}, session=tx
+        )
         if not session:
             raise HTTPException(404, "Attendance session not found")
-        rows = await db.attendance.find({"session_id": session_id, "attendance_id": {"$in": ids}}, session=tx).to_list(None)
+        rows = await db.attendance.find(
+            {"session_id": session_id, "attendance_id": {"$in": ids}}, session=tx
+        ).to_list(None)
         if len(rows) != len(ids) or {r["attendance_id"] for r in rows} != set(ids):
             raise HTTPException(409, "Attendance records do not match session")
         now = datetime.now(timezone.utc)
         for record in data.records:
-            result = await db.attendance.update_one({"session_id": session_id, "attendance_id": record.attendance_id}, {"$set": {"status": record.status, "marked_by": current_user.user_id, "updated_at": now}}, session=tx)
+            result = await db.attendance.update_one(
+                {"session_id": session_id, "attendance_id": record.attendance_id},
+                {
+                    "$set": {
+                        "status": record.status,
+                        "marked_by": current_user.user_id,
+                        "updated_at": now,
+                    }
+                },
+                session=tx,
+            )
             if result.matched_count != 1:
                 raise HTTPException(409, "Attendance record changed")
-        await db.attendance_sessions.update_one({"session_id": session_id}, {"$set": {"updated_at": now}}, session=tx)
-        await db.attendance_audit.insert_one({"action": "update", "session_id": session_id, "actor": current_user.user_id, "at": now, "before": rows, "after": [r.dict() for r in data.records]}, session=tx)
+        await db.attendance_sessions.update_one(
+            {"session_id": session_id}, {"$set": {"updated_at": now}}, session=tx
+        )
+        await db.attendance_audit.insert_one(
+            {
+                "action": "update",
+                "session_id": session_id,
+                "actor": current_user.user_id,
+                "at": now,
+                "before": rows,
+                "after": [r.dict() for r in data.records],
+            },
+            session=tx,
+        )
         return {"message": "Attendance updated successfully", "updated_count": len(ids)}
+
     async with await client.start_session() as tx:
         return await tx.with_transaction(update)
 
@@ -2189,25 +2350,38 @@ async def export_attendance(
         raise HTTPException(422, "Start month must not exceed end month")
     if bounds:
         query["date"] = bounds
-    records = await db.attendance.find(query, {"_id": 0}).sort([("date", 1), ("session_id", 1), ("user_id", 1)]).to_list(None)
+    records = (
+        await db.attendance.find(query, {"_id": 0})
+        .sort([("date", 1), ("session_id", 1), ("user_id", 1)])
+        .to_list(None)
+    )
     if len(records) > 1048575:
-        raise HTTPException(422, "Export exceeds Excel row limit; select a shorter period")
+        raise HTTPException(
+            422, "Export exceeds Excel row limit; select a shorter period"
+        )
     ids = list({r.get("user_id") for r in records if r.get("user_id")})
     users = {}
     for offset in range(0, len(ids), 500):
-        async for user in db.users.find({"user_id": {"$in": ids[offset:offset+500]}}, {"_id": 0, "user_id": 1, "name": 1, "its_no": 1}):
+        async for user in db.users.find(
+            {"user_id": {"$in": ids[offset : offset + 500]}},
+            {"_id": 0, "user_id": 1, "name": 1, "its_no": 1},
+        ):
             users[user["user_id"]] = user
     export_rows = []
     for record in records:
         user = users.get(record.get("user_id"), {})
-        export_rows.append({
-            "date": record.get("date"),
-            "attendance_type": record.get("attendance_type"),
-            "event_name": record.get("event_name"),
-            "name": user.get("name") or record.get("member_name") or "Former/unknown member",
-            "its_no": user.get("its_no") or record.get("its_no") or "",
-            "status": record.get("status"),
-        })
+        export_rows.append(
+            {
+                "date": record.get("date"),
+                "attendance_type": record.get("attendance_type"),
+                "event_name": record.get("event_name"),
+                "name": user.get("name")
+                or record.get("member_name")
+                or "Former/unknown member",
+                "its_no": user.get("its_no") or record.get("its_no") or "",
+                "status": record.get("status"),
+            }
+        )
     buffer = BytesIO()
     await run_in_threadpool(generate_attendance_excel, export_rows, buffer)
     buffer.seek(0)
@@ -2215,7 +2389,10 @@ async def export_attendance(
     return StreamingResponse(
         buffer,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
     )
 
 
@@ -2258,6 +2435,7 @@ async def apply_fee_admin_change(
     action: str,
     reason: str,
     admin: User,
+    session=None,
 ):
     now = datetime.now(timezone.utc)
 
@@ -2296,6 +2474,7 @@ async def apply_fee_admin_change(
                 "audit_history": audit_entry,
             },
         },
+        session=session,
     )
 
     if result.matched_count == 0:
@@ -2371,10 +2550,11 @@ def resolve_fee_amount(settings: dict, month: str):
     return selected_rate["amount"]
 
 
-async def get_fee_amount_for_month(month: str):
+async def get_fee_amount_for_month(month: str, session=None):
     settings = await db.fee_settings.find_one(
         {"_id": "fee_main"},
         {"_id": 0},
+        session=session,
     )
 
     if not settings:
@@ -2440,80 +2620,44 @@ async def update_fee_settings(
     data: FeeSettingsRequest,
     admin: User = Depends(require_admin),
 ):
-    now = datetime.now(timezone.utc)
+    async def update_in_transaction(session):
+        now = datetime.now(timezone.utc)
 
-    existing = (
-        await db.fee_settings.find_one(
-            {"_id": "fee_main"},
-            {"_id": 0},
-        )
-        or {}
-    )
-
-    history = existing.get("rate_history", [])
-    billing_start = existing.get("billing_start_month")
-
-    amount = round(data.monthly_amount, 2)
-
-    if amount <= 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Monthly amount must be positive",
+        existing = (
+            await db.fee_settings.find_one(
+                {"_id": "fee_main"},
+                {"_id": 0},
+                session=session,
+            )
+            or {}
         )
 
-    effective_month = None
+        history = existing.get("rate_history", [])
+        billing_start = existing.get("billing_start_month")
 
-    # FIRST TIME CONFIGURATION
-    if not history:
-        if not data.billing_start_month:
+        amount = round(data.monthly_amount, 2)
+
+        if amount <= 0:
             raise HTTPException(
                 status_code=400,
-                detail="Billing start month is required",
+                detail="Monthly amount must be positive",
             )
 
-        billing_start = validate_fee_month(data.billing_start_month)
+        effective_month = None
 
-        effective_month = billing_start
+        # FIRST TIME CONFIGURATION
+        if not history:
+            if not data.billing_start_month:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Billing start month is required",
+                )
 
-        history = [
-            {
-                "effective_month": effective_month,
-                "amount": amount,
-                "updated_by": admin.user_id,
-                "updated_by_name": admin.name,
-                "updated_at": now,
-            }
-        ]
+            billing_start = validate_fee_month(data.billing_start_month)
 
-    else:
-        # Billing start month cannot be changed casually.
-        if (
-            data.billing_start_month is not None
-            and data.billing_start_month != billing_start
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail="Billing start month cannot be changed",
-            )
-
-        latest_rate = max(
-            history,
-            key=lambda rate: rate["effective_month"],
-        )
-
-        # ONLY CHANGE PRICE WHEN AMOUNT IS DIFFERENT
-        if amount != latest_rate["amount"]:
-
-            effective_month = max(
-                get_next_fee_month(),
-                billing_start,
-            )
+            effective_month = billing_start
 
             history = [
-                rate for rate in history if rate["effective_month"] != effective_month
-            ]
-
-            history.append(
                 {
                     "effective_month": effective_month,
                     "amount": amount,
@@ -2521,69 +2665,128 @@ async def update_fee_settings(
                     "updated_by_name": admin.name,
                     "updated_at": now,
                 }
+            ]
+
+        else:
+            # Billing start month cannot be changed casually.
+            if (
+                data.billing_start_month is not None
+                and data.billing_start_month != billing_start
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Billing start month cannot be changed",
+                )
+
+            latest_rate = max(
+                history,
+                key=lambda rate: rate["effective_month"],
             )
 
-    history.sort(key=lambda rate: rate["effective_month"])
+            # ONLY CHANGE PRICE WHEN AMOUNT IS DIFFERENT
+            if amount != latest_rate["amount"]:
 
-    update_data = data.model_dump(
-        exclude_unset=True,
-        exclude={
-            "billing_start_month",
-            "monthly_amount",
-        },
-    )
+                effective_month = max(
+                    get_next_fee_month(),
+                    billing_start,
+                )
 
-    update_data.update(
-        {
-            "monthly_amount": amount,
-            "billing_start_month": billing_start,
-            "rate_history": history,
-            "updated_by": admin.user_id,
-            "updated_at": now,
+                history = [
+                    rate
+                    for rate in history
+                    if rate["effective_month"] != effective_month
+                ]
+
+                history.append(
+                    {
+                        "effective_month": effective_month,
+                        "amount": amount,
+                        "updated_by": admin.user_id,
+                        "updated_by_name": admin.name,
+                        "updated_at": now,
+                    }
+                )
+
+        history.sort(key=lambda rate: rate["effective_month"])
+
+        update_data = data.model_dump(
+            exclude_unset=True,
+            exclude={
+                "billing_start_month",
+                "monthly_amount",
+            },
+        )
+
+        update_data.update(
+            {
+                "monthly_amount": amount,
+                "billing_start_month": billing_start,
+                "rate_history": history,
+                "updated_by": admin.user_id,
+                "updated_at": now,
+            }
+        )
+
+        await db.fee_settings.update_one(
+            {"_id": "fee_main"},
+            {
+                "$set": update_data,
+                "$setOnInsert": {"created_at": now},
+            },
+            upsert=True,
+            session=session,
+        )
+
+        # UPDATE FUTURE UNPAID RECORDS ONLY
+        if effective_month:
+            future_start = max(
+                effective_month,
+                get_next_fee_month(),
+            )
+
+            # Apply the rate applicable to each future interval, not one flat rate.
+            for index, rate in enumerate(history):
+                lower = max(future_start, rate["effective_month"])
+                upper = (
+                    history[index + 1]["effective_month"]
+                    if index + 1 < len(history)
+                    else None
+                )
+                if upper is not None and lower >= upper:
+                    continue
+                month_query = {"$gte": lower}
+                if upper is not None:
+                    month_query["$lt"] = upper
+                await db.fees.update_many(
+                    {
+                        "month": month_query,
+                        "status": "due",
+                        "is_deleted": {"$ne": True},
+                    },
+                    {
+                        "$set": {
+                            "amount": rate["amount"],
+                            "updated_by": admin.user_id,
+                            "updated_at": now,
+                        }
+                    },
+                    session=session,
+                )
+
+        settings = await db.fee_settings.find_one(
+            {"_id": "fee_main"},
+            {"_id": 0},
+            session=session,
+        )
+
+        return {
+            "message": "Fee settings updated successfully",
+            "effective_month": effective_month,
+            "settings": settings,
         }
-    )
 
-    await db.fee_settings.update_one(
-        {"_id": "fee_main"},
-        {
-            "$set": update_data,
-            "$setOnInsert": {"created_at": now},
-        },
-        upsert=True,
-    )
-
-    # UPDATE FUTURE UNPAID RECORDS ONLY
-    if effective_month:
-        future_start = max(
-            effective_month,
-            get_next_fee_month(),
-        )
-
-        await db.fees.update_many(
-            {
-                "month": {"$gte": future_start},
-                "status": "due",
-                "is_deleted": {"$ne": True},
-            },
-            {
-                "$set": {
-                    "amount": amount,
-                    "updated_by": admin.user_id,
-                    "updated_at": now,
-                }
-            },
-        )
-
-    settings = await db.fee_settings.find_one(
-        {"_id": "fee_main"},
-        {"_id": 0},
-    )
-
-    return {
-        "message": "Fee settings updated successfully",
-        "effective_month": effective_month,
-        "settings": settings,
-    }
+    async with await client.start_session() as session:
+        return await session.with_transaction(update_in_transaction)
 
 
 @api_router.post("/fees")
@@ -2631,13 +2834,14 @@ async def update_fee(
             detail="Recorded fee amount cannot be changed",
         )
 
-    return await mark_multiple_fees_paid(
+    return await verify_fee_payment(
         BulkMarkFeesPaidRequest(
             user_id=fee_data.user_id,
             months=[fee_data.month],
             paid_date=fee_data.paid_date,
         ),
         current_user=current_user,
+        expected_amount=fee_data.amount,
     )
 
 
@@ -2646,147 +2850,109 @@ async def mark_multiple_fees_paid(
     data: BulkMarkFeesPaidRequest,
     current_user: User = Depends(get_current_user),
 ):
+    return await verify_fee_payment(data, current_user)
+
+
+async def verify_fee_payment(data, current_user, expected_amount=None):
     await require_permission("fees", current_user)
 
     months = sorted(set(data.months))
-
-    if not months or len(months) > 12:
-        raise HTTPException(
-            status_code=400,
-            detail="Select between 1 and 12 months",
-        )
-
+    if not months or len(data.months) > 12 or len(months) != len(data.months):
+        raise HTTPException(400, "Select between 1 and 12 months")
     for month in months:
-        try:
-            parsed = datetime.strptime(month, "%Y-%m")
-            if parsed.strftime("%Y-%m") != month:
-                raise ValueError
-        except ValueError:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid month: {month}",
-            )
+        validate_fee_month(month)
+    payment_date = validate_fee_payment_date(data.paid_date)
 
-    try:
-        payment_date = datetime.strptime(data.paid_date, "%Y-%m-%d").date()
-
-        today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
-
-        if payment_date > today:
-            raise ValueError
-
-    except ValueError:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid payment date",
+    async def verify(session):
+        member = await db.users.find_one(
+            {"user_id": data.user_id, "role": "member"},
+            {"_id": 0, "name": 1},
+            session=session,
         )
-
-    member = await db.users.find_one(
-        {"user_id": data.user_id, "role": "member"},
-        {"_id": 0, "user_id": 1, "name": 1},
-    )
-
-    if not member:
-        raise HTTPException(
-            status_code=404,
-            detail="Member not found",
-        )
-
-    records = await db.fees.find(
-        {
-            "user_id": data.user_id,
-            "month": {"$in": months},
-            "is_deleted": {"$ne": True},
-        },
-        {"_id": 0, "audit_history": 0},
-    ).to_list(12)
-
-    if len(records) != len(months):
-        raise HTTPException(
-            status_code=400,
-            detail="Some selected fee records do not exist",
-        )
-
-    pending_records = [record for record in records if record["status"] == "due"]
-
-    if not pending_records:
-        raise HTTPException(
-            status_code=400,
-            detail="Selected months are already paid",
-        )
-
-    now = datetime.now(timezone.utc)
-
-    paid_months = []
-    total_amount = 0
-
-    for record in pending_records:
-        result = await db.fees.update_one(
+        if not member:
+            raise HTTPException(404, "Member not found")
+        records = await db.fees.find(
             {
                 "user_id": data.user_id,
-                "month": record["month"],
-                "status": "due",
+                "month": {"$in": months},
                 "is_deleted": {"$ne": True},
-                "amount": record["amount"],
-                "updated_at": record.get("updated_at"),
             },
-            {
-                "$set": {
-                    "status": "paid",
-                    "paid_date": payment_date.isoformat(),
-                    "updated_by": current_user.user_id,
-                    "verified_by": current_user.user_id,
-                    "verified_by_name": current_user.name,
-                    "verified_at": now,
-                    "updated_at": now,
-                }
-            },
-        )
-
-        if result.modified_count:
-            paid_months.append(record["month"])
-            total_amount += record["amount"]
-
-    failed_months = [
-        record["month"]
-        for record in pending_records
-        if record["month"] not in paid_months
-    ]
-
-    if not paid_months:
-        raise HTTPException(
-            status_code=409,
-            detail="Fee records changed. Refresh and try again.",
-        )
-
-    if paid_months:
+            {"_id": 0, "audit_history": 0},
+            session=session,
+        ).to_list(13)
+        if len(records) != len(months) or {r["month"] for r in records} != set(months):
+            raise HTTPException(400, "Some selected fee records do not exist")
+        if any(r["status"] != "due" for r in records):
+            raise HTTPException(
+                409,
+                "Some selected months are no longer pending. Refresh and try again.",
+            )
+        if expected_amount is not None and any(
+            r["amount"] != expected_amount for r in records
+        ):
+            raise HTTPException(409, "Fee amount changed. Refresh and try again.")
+        now = datetime.now(timezone.utc)
+        total = round(sum(r["amount"] for r in records), 2)
+        for record in records:
+            changes = {
+                "status": "paid",
+                "paid_date": payment_date,
+                "updated_by": current_user.user_id,
+                "verified_by": current_user.user_id,
+                "verified_by_name": current_user.name,
+                "verified_at": now,
+                "updated_at": now,
+            }
+            result = await db.fees.update_one(
+                {
+                    "fee_id": record["fee_id"],
+                    "status": "due",
+                    "is_deleted": {"$ne": True},
+                    "amount": record["amount"],
+                    "updated_at": record.get("updated_at"),
+                },
+                {
+                    "$set": changes,
+                    "$push": {
+                        "audit_history": {
+                            "audit_id": f"audit_{uuid.uuid4().hex}",
+                            "fee_id": record["fee_id"],
+                            "user_id": data.user_id,
+                            "month": record["month"],
+                            "action": "verify_payment",
+                            "reason": "Payment verified",
+                            "performed_by": current_user.user_id,
+                            "performed_by_name": current_user.name,
+                            "performed_at": now,
+                            "before": {k: record.get(k) for k in changes},
+                            "after": changes.copy(),
+                        }
+                    },
+                },
+                session=session,
+            )
+            if result.modified_count != 1:
+                raise HTTPException(409, "Fee records changed. Refresh and try again.")
         notification = NotificationRecord(
             user_id=data.user_id,
             title="Fee Payment Confirmed",
-            message=(
-                f"Your payment of Rs. {total_amount:,.2f} "
-                f"for {', '.join(paid_months)} "
-                "has been verified successfully."
-            ),
+            message=f"Your payment of Rs. {total:,.2f} for {', '.join(months)} has been verified successfully.",
         )
+        await db.notifications.insert_one(notification.model_dump(), session=session)
+        return {
+            "message": "Fee payment verified",
+            "failed_months": [],
+            "partial_success": False,
+            "member_name": member["name"],
+            "paid_months": months,
+            "paid_count": len(months),
+            "total_amount": total,
+            "paid_date": payment_date,
+            "verified_by": current_user.name,
+        }
 
-        await db.notifications.insert_one(notification.model_dump())
-
-    return {
-        "message": (
-            "Payment partially verified. Refresh and review remaining months."
-            if failed_months
-            else "Fee payment verified"
-        ),
-        "failed_months": failed_months,
-        "partial_success": bool(failed_months),
-        "member_name": member["name"],
-        "paid_months": paid_months,
-        "paid_count": len(paid_months),
-        "total_amount": round(total_amount, 2),
-        "paid_date": payment_date.isoformat(),
-        "verified_by": current_user.name,
-    }
+    async with await client.start_session() as session:
+        return await session.with_transaction(verify)
 
 
 def get_fee_year_query(year: int):
@@ -3330,7 +3496,7 @@ async def get_my_fees(current_user: User = Depends(get_current_user)):
             {"_id": 0, "audit_history": 0},
         )
         .sort("month", -1)
-        .to_list(1000)
+        .to_list(None)
     )
     total_due = sum(f["amount"] for f in fees if f["status"] == "due")
     total_paid = sum(f["amount"] for f in fees if f["status"] == "paid")
@@ -3350,7 +3516,7 @@ async def get_user_fees(user_id: str, current_user: User = Depends(get_current_u
             {"_id": 0, "audit_history": 0},
         )
         .sort("month", -1)
-        .to_list(1000)
+        .to_list(None)
     )
     return fees
 
@@ -3365,7 +3531,7 @@ async def get_all_fees(current_user: User = Depends(get_current_user)):
             {"_id": 0, "audit_history": 0},
         )
         .sort("month", -1)
-        .to_list(1000)
+        .to_list(None)
     )
     return fees
 
@@ -3379,7 +3545,7 @@ async def get_all_fees_detailed(current_user: User = Depends(get_current_user)):
             {"_id": 0, "audit_history": 0},
         )
         .sort("month", -1)
-        .to_list(1000)
+        .to_list(None)
     )
     result = []
     for fee in fees:
@@ -3484,34 +3650,43 @@ async def delete_fee(
     data: FeeDeleteRequest,
     admin: User = Depends(require_admin),
 ):
-    existing = await db.fees.find_one(
-        {
-            "fee_id": fee_id,
-            "is_deleted": {"$ne": True},
-        },
-        {"_id": 0},
-    )
-
-    if not existing:
-        raise HTTPException(
-            status_code=404,
-            detail="Active fee record not found",
+    async def mutate(session):
+        await db.fee_settings.update_one(
+            {"_id": "fee_main"}, {"$inc": {"generation_revision": 1}}, session=session
+        )
+        existing = await db.fees.find_one(
+            {
+                "fee_id": fee_id,
+                "is_deleted": {"$ne": True},
+            },
+            {"_id": 0},
+            session=session,
         )
 
-    reason = validate_fee_reason(data.reason)
+        if not existing:
+            raise HTTPException(
+                status_code=404,
+                detail="Active fee record not found",
+            )
 
-    return await apply_fee_admin_change(
-        existing=existing,
-        changes={
-            "is_deleted": True,
-            "deleted_by": admin.user_id,
-            "deleted_at": datetime.now(timezone.utc),
-            "deletion_reason": reason,
-        },
-        action="soft_delete",
-        reason=reason,
-        admin=admin,
-    )
+        reason = validate_fee_reason(data.reason)
+
+        return await apply_fee_admin_change(
+            existing=existing,
+            changes={
+                "is_deleted": True,
+                "deleted_by": admin.user_id,
+                "deleted_at": datetime.now(timezone.utc),
+                "deletion_reason": reason,
+            },
+            action="soft_delete",
+            reason=reason,
+            admin=admin,
+            session=session,
+        )
+
+    async with await client.start_session() as session:
+        return await session.with_transaction(mutate)
 
 
 @api_router.put("/fees/{fee_id}/correct")
@@ -3520,76 +3695,87 @@ async def correct_fee_record(
     data: FeeCorrectionRequest,
     admin: User = Depends(require_admin),
 ):
-    existing = await db.fees.find_one(
-        {
-            "fee_id": fee_id,
-            "is_deleted": {"$ne": True},
-        },
-        {"_id": 0},
-    )
-
-    if not existing:
-        raise HTTPException(
-            status_code=404,
-            detail="Fee record not found",
+    async def mutate(session):
+        await db.fee_settings.update_one(
+            {"_id": "fee_main"}, {"$inc": {"generation_revision": 1}}, session=session
+        )
+        existing = await db.fees.find_one(
+            {
+                "fee_id": fee_id,
+                "is_deleted": {"$ne": True},
+            },
+            {"_id": 0},
+            session=session,
         )
 
-    reason = validate_fee_reason(data.reason)
-
-    if existing["status"] != "paid":
-        raise HTTPException(
-            status_code=400,
-            detail="Only paid records can be corrected",
-        )
-
-    if data.action == "correct_date":
-
-        if not data.paid_date:
+        if not existing:
             raise HTTPException(
-                status_code=400,
-                detail="Payment date is required",
+                status_code=404,
+                detail="Fee record not found",
             )
 
-        corrected_date = validate_fee_payment_date(data.paid_date)
+        reason = validate_fee_reason(data.reason)
 
-        if corrected_date == existing.get("paid_date"):
+        if existing["status"] != "paid":
             raise HTTPException(
                 status_code=400,
-                detail="Payment date is unchanged",
+                detail="Only paid records can be corrected",
             )
 
-        changes = {
-            "paid_date": corrected_date,
-        }
+        if data.action == "correct_date":
 
-    elif data.action == "reverse_payment":
+            if not data.paid_date:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Payment date is required",
+                )
 
-        changes = {
-            "status": "due",
-            "paid_date": None,
-            "verified_by": None,
-            "verified_by_name": None,
-            "verified_at": None,
-        }
+            corrected_date = validate_fee_payment_date(data.paid_date)
 
-        # A reversed future payment must use
-        # the currently applicable future rate.
-        if existing["month"] > get_current_fee_month():
-            changes["amount"] = await get_fee_amount_for_month(existing["month"])
+            if corrected_date == existing.get("paid_date"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Payment date is unchanged",
+                )
 
-    else:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid correction action",
+            changes = {
+                "paid_date": corrected_date,
+            }
+
+        elif data.action == "reverse_payment":
+
+            changes = {
+                "status": "due",
+                "paid_date": None,
+                "verified_by": None,
+                "verified_by_name": None,
+                "verified_at": None,
+            }
+
+            # A reversed future payment must use
+            # the currently applicable future rate.
+            if existing["month"] > get_current_fee_month():
+                changes["amount"] = await get_fee_amount_for_month(
+                    existing["month"], session=session
+                )
+
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid correction action",
+            )
+
+        return await apply_fee_admin_change(
+            existing=existing,
+            changes=changes,
+            action=data.action,
+            reason=reason,
+            admin=admin,
+            session=session,
         )
 
-    return await apply_fee_admin_change(
-        existing=existing,
-        changes=changes,
-        action=data.action,
-        reason=reason,
-        admin=admin,
-    )
+    async with await client.start_session() as session:
+        return await session.with_transaction(mutate)
 
 
 @api_router.post("/fees/{fee_id}/restore")
@@ -3598,166 +3784,145 @@ async def restore_fee_record(
     data: FeeRestoreRequest,
     admin: User = Depends(require_admin),
 ):
-    existing = await db.fees.find_one(
-        {
-            "fee_id": fee_id,
-            "is_deleted": True,
-        },
-        {"_id": 0},
-    )
-
-    if not existing:
-        raise HTTPException(
-            status_code=404,
-            detail="Deleted fee record not found",
+    async def mutate(session):
+        await db.fee_settings.update_one(
+            {"_id": "fee_main"}, {"$inc": {"generation_revision": 1}}, session=session
+        )
+        existing = await db.fees.find_one(
+            {
+                "fee_id": fee_id,
+                "is_deleted": True,
+            },
+            {"_id": 0},
+            session=session,
         )
 
-    changes = {
-        "is_deleted": False,
-        "deleted_by": None,
-        "deleted_at": None,
-        "deletion_reason": None,
-    }
+        if not existing:
+            raise HTTPException(
+                status_code=404,
+                detail="Deleted fee record not found",
+            )
 
-    # Refresh the applicable amount only for
-    # unpaid future months.
-    if existing["status"] == "due" and existing["month"] > get_current_fee_month():
-        changes["amount"] = await get_fee_amount_for_month(existing["month"])
+        changes = {
+            "is_deleted": False,
+            "deleted_by": None,
+            "deleted_at": None,
+            "deletion_reason": None,
+        }
 
-    return await apply_fee_admin_change(
-        existing=existing,
-        changes=changes,
-        action="restore",
-        reason=data.reason,
-        admin=admin,
-    )
+        # Refresh the applicable amount only for
+        # unpaid future months.
+        if existing["status"] == "due" and existing["month"] > get_current_fee_month():
+            changes["amount"] = await get_fee_amount_for_month(
+                existing["month"], session=session
+            )
+
+        return await apply_fee_admin_change(
+            existing=existing,
+            changes=changes,
+            action="restore",
+            reason=data.reason,
+            admin=admin,
+            session=session,
+        )
+
+    async with await client.start_session() as session:
+        return await session.with_transaction(mutate)
+
+
+async def generate_fee_records(current_user: User, *, month=None, year=None):
+    """Serialize generation with rate updates and commit the entire batch together."""
+
+    async def generate_in_transaction(session):
+        # A real write to the same settings document used by update_fee_settings
+        # forces concurrent rate changes and generation to conflict and retry.
+        locked = await db.fee_settings.update_one(
+            {"_id": "fee_main"},
+            {"$inc": {"generation_revision": 1}},
+            session=session,
+        )
+        if not locked.matched_count:
+            raise HTTPException(400, "Admin must configure fee settings first")
+        settings = await db.fee_settings.find_one(
+            {"_id": "fee_main"},
+            session=session,
+        )
+        if not settings.get("rate_history") or not settings.get("billing_start_month"):
+            raise HTTPException(400, "Admin must configure fee settings first")
+        billing_start = validate_fee_month(settings["billing_start_month"])
+        months = (
+            [month]
+            if month is not None
+            else [
+                f"{year}-{number:02d}"
+                for number in range(1, 13)
+                if f"{year}-{number:02d}" >= billing_start
+            ]
+        )
+        if month is not None and month < billing_start:
+            raise HTTPException(400, "Month is before the billing start month")
+        amounts = {m: resolve_fee_amount(settings, m) for m in months}
+        users = await db.users.find(
+            {"role": "member"},
+            {"_id": 0, "user_id": 1},
+            session=session,
+        ).to_list(None)
+        created = 0
+        for m in months:
+            for user in users:
+                fee = FeeRecord(
+                    user_id=user["user_id"],
+                    month=m,
+                    amount=amounts[m],
+                    status="due",
+                    updated_by=current_user.user_id,
+                )
+                result = await db.fees.update_one(
+                    {"user_id": user["user_id"], "month": m},
+                    {"$setOnInsert": fee.model_dump()},
+                    upsert=True,
+                    session=session,
+                )
+                created += int(result.upserted_id is not None)
+        skipped = len(users) * len(months) - created
+        if month is not None:
+            return {
+                "message": f"Generated {created} fee records for {month}",
+                "month": month,
+                "monthly_amount": amounts[month],
+                "total_members": len(users),
+                "created": created,
+                "skipped": skipped,
+            }
+        return {
+            "message": "Annual fee generation completed",
+            "year": year,
+            "created": created,
+            "skipped": skipped,
+            "generated_months": months,
+        }
+
+    async with await client.start_session() as session:
+        return await session.with_transaction(generate_in_transaction)
 
 
 @api_router.post("/admin/generate-fees/{month}")
 async def generate_monthly_fees(
-    month: str,
-    current_user: User = Depends(get_current_user),
+    month: str, current_user: User = Depends(get_current_user)
 ):
     await require_permission("fees", current_user)
-
-    try:
-        parsed_month = datetime.strptime(month, "%Y-%m")
-        if parsed_month.strftime("%Y-%m") != month:
-            raise ValueError
-    except ValueError:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid month. Use YYYY-MM format",
-        )
-
-    settings = await db.fee_settings.find_one({"_id": "fee_main"})
-
-    if not settings:
-        raise HTTPException(
-            status_code=400,
-            detail="Admin must configure fee settings first",
-        )
-
-    amount = await get_fee_amount_for_month(month)
-
-    users = await db.users.find(
-        {"role": "member"},
-        {"_id": 0, "user_id": 1},
-    ).to_list(1000)
-
-    created_count = 0
-
-    for user in users:
-        new_fee = FeeRecord(
-            user_id=user["user_id"],
-            month=month,
-            amount=amount,
-            status="due",
-            updated_by=current_user.user_id,
-        )
-
-        result = await db.fees.update_one(
-            {
-                "user_id": user["user_id"],
-                "month": month,
-            },
-            {
-                "$setOnInsert": new_fee.model_dump(),
-            },
-            upsert=True,
-        )
-
-        if result.upserted_id is not None:
-            created_count += 1
-
-    return {
-        "message": f"Generated {created_count} fee records for {month}",
-        "month": month,
-        "monthly_amount": amount,
-        "total_members": len(users),
-        "created": created_count,
-        "skipped": len(users) - created_count,
-    }
+    validate_fee_month(month)
+    return await generate_fee_records(current_user, month=month)
 
 
 @api_router.post("/admin/generate-annual-fees/{year}")
 async def generate_annual_fees(
-    year: int,
-    current_user: User = Depends(get_current_user),
+    year: int, current_user: User = Depends(get_current_user)
 ):
     await require_permission("fees", current_user)
-
     if year < 1900 or year > 9998:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid year",
-        )
-
-    settings = await db.fee_settings.find_one(
-        {"_id": "fee_main"},
-        {"_id": 0},
-    )
-
-    if (
-        not settings
-        or not settings.get("rate_history")
-        or not settings.get("billing_start_month")
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="Admin must configure fee settings first",
-        )
-
-    billing_start = settings["billing_start_month"]
-
-    created_count = 0
-    skipped_count = 0
-    generated_months = []
-
-    for month_number in range(1, 13):
-
-        month = f"{year}-{month_number:02d}"
-
-        if month < billing_start:
-            continue
-
-        result = await generate_monthly_fees(
-            month=month,
-            current_user=current_user,
-        )
-
-        created_count += result["created"]
-        skipped_count += result["skipped"]
-
-        generated_months.append(month)
-
-    return {
-        "message": "Annual fee generation completed",
-        "year": year,
-        "created": created_count,
-        "skipped": skipped_count,
-        "generated_months": generated_months,
-    }
+        raise HTTPException(400, "Invalid year")
+    return await generate_fee_records(current_user, year=year)
 
 
 @api_router.post("/fees/send-reminders")
@@ -3772,63 +3937,161 @@ async def send_fee_reminders(current_user: User = Depends(get_current_user)):
         {"_id": 0, "audit_history": 0},
     ).to_list(None)
     sent = 0
+    day = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
     for fee in due_fees:
+        member = await db.users.find_one(
+            {
+                "user_id": fee["user_id"],
+                "role": "member",
+                "notifications_enabled": {"$ne": False},
+            },
+            {"_id": 1},
+        )
+        if not member:
+            continue
+        key = f"fee_reminder:{fee['fee_id']}:{day}"
         notification = NotificationRecord(
             user_id=fee["user_id"],
             title="Fee Reminder",
             message=f"Your fee for {fee['month']} is still pending.",
         )
-        await db.notifications.insert_one(notification.dict())
-        sent += 1
+
+        # Keep the receipt separate from notifications, which expire after 12 hours.
+        async def remind(session):
+            if not await db.fees.find_one(
+                {"fee_id": fee["fee_id"], "status": "due", "is_deleted": {"$ne": True}},
+                session=session,
+            ):
+                return False
+            receipt = await db.fee_reminder_receipts.update_one(
+                {"_id": key},
+                {"$setOnInsert": {"created_at": datetime.now(timezone.utc)}},
+                upsert=True,
+                session=session,
+            )
+            if receipt.upserted_id is None:
+                return False
+            await db.notifications.insert_one(
+                notification.model_dump(), session=session
+            )
+            return True
+
+        try:
+            async with await client.start_session() as session:
+                sent += int(await session.with_transaction(remind))
+        except DuplicateKeyError:
+            if not await db.fee_reminder_receipts.find_one({"_id": key}):
+                raise
     return {"message": f"{sent} reminders sent"}
 
 
 # ============= UNIFORM CATALOG ENDPOINTS =============
+async def uniform_stock_write(query, update, *, session):
+    stock = await db.uniform_inventory.find_one(query, session=session)
+    if stock is None:
+        raise HTTPException(409, "Stock missing or insufficient")
+    fields = (
+        "total_quantity",
+        "available_quantity",
+        "assigned_quantity",
+        "repair_quantity",
+        "damaged_quantity",
+    )
+
+    def validate(doc):
+        values = [doc.get(k, 0) for k in fields]
+        if any(type(v) is not int or v < 0 for v in values) or values[0] != sum(
+            values[1:]
+        ):
+            raise HTTPException(
+                409, "Inconsistent uniform stock; contact administrator"
+            )
+
+    validate(stock)
+    result = await db.uniform_inventory.update_one(query, update, session=session)
+    updated = await db.uniform_inventory.find_one(
+        {"_id": stock["_id"]}, session=session
+    )
+    validate(updated)
+    return result
+
+
+async def run_uniform_transaction(operation):
+    # Serialize uniform mutations, including checks for records not yet present.
+    async def callback(session):
+        notices = []
+
+        async def queue_notice(title, message):
+            notices.append((title, message))
+
+        await db.uniform_mutation_lock.update_one(
+            {"_id": "uniforms"}, {"$inc": {"revision": 1}}, upsert=True, session=session
+        )
+        result = await operation(session, queue_notice)
+        return result, notices
+
+    async with await client.start_session() as session:
+        result, notices = await session.with_transaction(callback)
+    for title, message in notices:
+        try:
+            await notify_all_users(title, message)
+        except Exception:
+            logger.exception("Uniform notification failed after commit")
+    return result
+
+
 @api_router.post("/uniforms/catalog")
 async def create_uniform_catalog(
     data: CreateUniformCatalogRequest,
     current_user: User = Depends(get_current_user),
 ):
-    """
-    Create a complete uniform package.
-    """
-    await require_permission("uniforms", current_user)
-    if not data.name.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Uniform name is required",
+    async def operation(session, queue_notice):
+        """
+        Create a complete uniform package.
+        """
+        await require_permission("uniforms", current_user)
+        if not data.name.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Uniform name is required",
+            )
+        if data.price < 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Price cannot be negative",
+            )
+        if not data.components:
+            raise HTTPException(
+                status_code=400,
+                detail="At least one uniform component is required",
+            )
+        if current_user.role != "admin" and data.price != 0:
+            raise HTTPException(403, "Only administrators may set pricing")
+        if len({c.component_id for c in data.components}) != len(data.components):
+            raise HTTPException(400, "Duplicate component IDs")
+        catalog = UniformCatalog(
+            name=data.name.strip(),
+            category=data.category.strip(),
+            description=data.description,
+            guide=data.guide,
+            images=data.images,
+            components=data.components,
+            price=data.price,
+            currency=data.currency,
+            is_mandatory=data.is_mandatory,
+            display_order=data.display_order,
+            created_by=current_user.user_id,
         )
-    if data.price < 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Price cannot be negative",
-        )
-    if not data.components:
-        raise HTTPException(
-            status_code=400,
-            detail="At least one uniform component is required",
-        )
-    catalog = UniformCatalog(
-        name=data.name.strip(),
-        category=data.category.strip(),
-        description=data.description,
-        guide=data.guide,
-        images=data.images,
-        components=data.components,
-        price=data.price,
-        currency=data.currency,
-        is_mandatory=data.is_mandatory,
-        display_order=data.display_order,
-        created_by=current_user.user_id,
-    )
-    await db.uniform_catalog.insert_one(catalog.model_dump())
+        await db.uniform_catalog.insert_one(catalog.model_dump(), session=session)
 
-    await notify_all_users(
-        "New Uniform Added",
-        f"{catalog.name} has been added to the uniform catalogue.",
-    )
+        await queue_notice(
+            "New Uniform Added",
+            f"{catalog.name} has been added to the uniform catalogue.",
+        )
 
-    return catalog
+        return catalog
+
+    return await run_uniform_transaction(operation)
 
 
 @api_router.get("/uniforms/catalog")
@@ -4082,50 +4345,83 @@ async def update_uniform_catalog(
     data: UpdateUniformCatalogRequest,
     current_user: User = Depends(get_current_user),
 ):
-    """
-    Update uniform catalogue.
-    Admin:
-        Can update everything including price.
-    Permitted uniform user:
-        Can update catalogue details/components/images,
-        but cannot change price.
-    """
-    await require_permission("uniforms", current_user)
-    existing = await db.uniform_catalog.find_one({"catalog_id": catalog_id})
-    if not existing:
-        raise HTTPException(
-            status_code=404,
-            detail="Catalog item not found",
+    async def operation(session, queue_notice):
+        """
+        Update uniform catalogue.
+        Admin:
+            Can update everything including price.
+        Permitted uniform user:
+            Can update catalogue details/components/images,
+            but cannot change price.
+        """
+        await require_permission("uniforms", current_user)
+        existing = await db.uniform_catalog.find_one(
+            {"catalog_id": catalog_id}, session=session
         )
-    update_data = data.model_dump(
-        exclude_unset=True,
-        exclude_none=True,
-    )
-    # --------------------------------------------------------
-    # PRICE PROTECTION
-    # --------------------------------------------------------
-    if current_user.role != "admin":
-        update_data.pop("price", None)
-        update_data.pop("currency", None)
-    if not update_data:
-        return {"message": "No changes provided"}
-    update_data["updated_at"] = datetime.now(timezone.utc)
-    await db.uniform_catalog.update_one(
-        {"catalog_id": catalog_id},
-        {"$set": update_data},
-    )
+        if not existing:
+            raise HTTPException(
+                status_code=404,
+                detail="Catalog item not found",
+            )
+        update_data = data.model_dump(
+            exclude_unset=True,
+            exclude_none=True,
+        )
+        # --------------------------------------------------------
+        # PRICE PROTECTION
+        # --------------------------------------------------------
+        if current_user.role != "admin":
+            update_data.pop("price", None)
+            update_data.pop("currency", None)
+        if current_user.role != "admin":
+            update_data.pop("active", None)
+        if "components" in update_data:
+            components_by_id = {c["component_id"]: c for c in update_data["components"]}
+            if not components_by_id or len(components_by_id) != len(
+                update_data["components"]
+            ):
+                raise HTTPException(400, "Invalid or duplicate components")
+            stocks = await db.uniform_inventory.find(
+                {"catalog_id": catalog_id}, session=session
+            ).to_list(None)
+            for stock in stocks:
+                component = components_by_id.get(stock["component_id"])
+                if not component or stock["size"] not in component.get(
+                    "available_sizes", []
+                ):
+                    raise HTTPException(409, "Component or size has existing stock")
+            history = await db.member_uniforms.find(
+                {"catalog_id": catalog_id}, session=session
+            ).to_list(None)
+            for record in history:
+                for old in record.get("components", []):
+                    component = components_by_id.get(old.get("component_id"))
+                    if not component or (
+                        old.get("size")
+                        and old["size"] not in component.get("available_sizes", [])
+                    ):
+                        raise HTTPException(
+                            409, "Component or size has assignment history"
+                        )
+        if not update_data:
+            return {"message": "No changes provided"}
+        update_data["updated_at"] = datetime.now(timezone.utc)
+        await db.uniform_catalog.update_one(
+            {"catalog_id": catalog_id}, {"$set": update_data}, session=session
+        )
 
-    updated_catalog = await db.uniform_catalog.find_one(
-        {"catalog_id": catalog_id},
-        {"_id": 0},
-    )
+        updated_catalog = await db.uniform_catalog.find_one(
+            {"catalog_id": catalog_id}, {"_id": 0}, session=session
+        )
 
-    await notify_all_users(
-        "Uniform Updated",
-        f"{updated_catalog['name']} has been updated.",
-    )
+        await queue_notice(
+            "Uniform Updated",
+            f"{updated_catalog['name']} has been updated.",
+        )
 
-    return {"message": "Catalog updated successfully"}
+        return {"message": "Catalog updated successfully"}
+
+    return await run_uniform_transaction(operation)
 
 
 @api_router.delete("/uniforms/catalog/{catalog_id}")
@@ -4133,20 +4429,34 @@ async def delete_uniform_catalog(
     catalog_id: str,
     admin: User = Depends(require_admin),
 ):
-    """Delete catalog item"""
-    inventory_exists = await db.uniform_inventory.find_one({"catalog_id": catalog_id})
-    if inventory_exists:
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot delete. Inventory exists for this catalog item.",
+    async def operation(session, queue_notice):
+        """Delete catalog item"""
+        inventory_exists = await db.uniform_inventory.find_one(
+            {"catalog_id": catalog_id}, session=session
         )
-    result = await db.uniform_catalog.delete_one({"catalog_id": catalog_id})
-    if result.deleted_count == 0:
-        raise HTTPException(
-            status_code=404,
-            detail="Catalog item not found",
+        if inventory_exists:
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot delete. Inventory exists for this catalog item.",
+            )
+        for collection in (
+            db.member_uniforms,
+            db.uniform_repairs,
+            db.uniform_purchases,
+        ):
+            if await collection.find_one({"catalog_id": catalog_id}, session=session):
+                raise HTTPException(409, "Catalogue has historical references")
+        result = await db.uniform_catalog.delete_one(
+            {"catalog_id": catalog_id}, session=session
         )
-    return {"message": "Catalog deleted successfully"}
+        if result.deleted_count == 0:
+            raise HTTPException(
+                status_code=404,
+                detail="Catalog item not found",
+            )
+        return {"message": "Catalog deleted successfully"}
+
+    return await run_uniform_transaction(operation)
 
 
 # ============= UNIFORM INVENTORY ENDPOINTS =============
@@ -4155,66 +4465,72 @@ async def create_uniform_inventory(
     data: CreateUniformInventoryRequest,
     current_user: User = Depends(get_current_user),
 ):
-    await require_permission("uniforms", current_user)
-    catalog = await db.uniform_catalog.find_one({"catalog_id": data.catalog_id})
-    if not catalog:
-        raise HTTPException(
-            status_code=404,
-            detail="Uniform catalog not found",
+    async def operation(session, queue_notice):
+        await require_permission("uniforms", current_user)
+        catalog = await db.uniform_catalog.find_one(
+            {"catalog_id": data.catalog_id}, session=session
         )
-    component = next(
-        (
-            c
-            for c in catalog.get("components", [])
-            if c.get("component_id") == data.component_id
-        ),
-        None,
-    )
-    if not component:
-        raise HTTPException(
-            status_code=404,
-            detail="Uniform component not found",
+        if not catalog:
+            raise HTTPException(
+                status_code=404,
+                detail="Uniform catalog not found",
+            )
+        component = next(
+            (
+                c
+                for c in catalog.get("components", [])
+                if c.get("component_id") == data.component_id
+            ),
+            None,
         )
-    if data.size not in component.get("available_sizes", []):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid size for selected component",
+        if not component:
+            raise HTTPException(
+                status_code=404,
+                detail="Uniform component not found",
+            )
+        if data.size not in component.get("available_sizes", []):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid size for selected component",
+            )
+        existing = await db.uniform_inventory.find_one(
+            {
+                "catalog_id": data.catalog_id,
+                "component_id": data.component_id,
+                "size": data.size,
+            },
+            session=session,
         )
-    existing = await db.uniform_inventory.find_one(
-        {
-            "catalog_id": data.catalog_id,
-            "component_id": data.component_id,
-            "size": data.size,
-        }
-    )
-    if existing:
-        raise HTTPException(
-            status_code=400,
-            detail="Inventory already exists for this component and size",
+        if existing:
+            raise HTTPException(
+                status_code=400,
+                detail="Inventory already exists for this component and size",
+            )
+        inventory = UniformInventory(
+            catalog_id=data.catalog_id,
+            component_id=data.component_id,
+            size=data.size,
+            total_quantity=data.total_quantity,
+            available_quantity=data.total_quantity,
+            purchase_price=data.purchase_price,
+            supplier=data.supplier,
+            purchase_date=data.purchase_date,
+            notes=data.notes,
+            minimum_stock=data.minimum_stock,
+            created_by=current_user.user_id,
         )
-    inventory = UniformInventory(
-        catalog_id=data.catalog_id,
-        component_id=data.component_id,
-        size=data.size,
-        total_quantity=data.total_quantity,
-        available_quantity=data.total_quantity,
-        purchase_price=data.purchase_price,
-        supplier=data.supplier,
-        purchase_date=data.purchase_date,
-        notes=data.notes,
-        minimum_stock=data.minimum_stock,
-        created_by=current_user.user_id,
-    )
-    await db.uniform_inventory.insert_one(inventory.model_dump())
+        await db.uniform_inventory.insert_one(inventory.model_dump(), session=session)
 
-    await notify_all_users(
-        "Uniform Stock Added",
-        f"New stock added for {catalog.get('name', 'uniform')} - "
-        f"{component.get('name', 'component')} ({data.size}), "
-        f"quantity: {data.total_quantity}.",
-    )
+        await queue_notice(
+            "Uniform Stock Added",
+            f"New stock added for {catalog.get('name', 'uniform')} - "
+            f"{component.get('name', 'component')} ({data.size}), "
+            f"quantity: {data.total_quantity}.",
+        )
 
-    return inventory
+        return inventory
+
+    return await run_uniform_transaction(operation)
 
 
 @api_router.get("/uniforms/inventory")
@@ -4316,89 +4632,95 @@ async def update_uniform_inventory(
     data: UpdateUniformInventoryRequest,
     current_user: User = Depends(get_current_user),
 ):
-    """Update uniform inventory details."""
-    await require_permission("uniforms", current_user)
-    existing = await db.uniform_inventory.find_one(
-        {
-            "inventory_id": inventory_id,
-        }
-    )
-    if not existing:
-        raise HTTPException(
-            status_code=404,
-            detail="Inventory not found",
+    async def operation(session, queue_notice):
+        """Update uniform inventory details."""
+        await require_permission("uniforms", current_user)
+        existing = await db.uniform_inventory.find_one(
+            {
+                "inventory_id": inventory_id,
+            },
+            session=session,
         )
-    update_data = data.model_dump(
-        exclude_unset=True,
-        exclude_none=True,
-    )
-    if not update_data:
-        return {"message": "No changes provided"}
-    # --------------------------------------------------------
-    # QUANTITY PROTECTION
-    # --------------------------------------------------------
-    if "total_quantity" in update_data:
-        new_total = update_data["total_quantity"]
-        assigned = existing.get(
-            "assigned_quantity",
-            0,
-        )
-        repair = existing.get(
-            "repair_quantity",
-            0,
-        )
-        damaged = existing.get(
-            "damaged_quantity",
-            0,
-        )
-        minimum_required = assigned + repair + damaged
-        if new_total < minimum_required:
+        if not existing:
             raise HTTPException(
-                status_code=400,
-                detail=(
-                    "Total quantity cannot be less than "
-                    "assigned, repair and damaged quantity."
-                ),
+                status_code=404,
+                detail="Inventory not found",
             )
-        update_data["available_quantity"] = new_total - assigned - repair - damaged
-    update_data["updated_at"] = datetime.now(timezone.utc)
-    await db.uniform_inventory.update_one(
-        {
-            "inventory_id": inventory_id,
-        },
-        {
-            "$set": update_data,
-        },
-    )
-
-    catalog = await db.uniform_catalog.find_one(
-        {"catalog_id": existing["catalog_id"]},
-        {"_id": 0, "name": 1, "components": 1},
-    )
-
-    component_name = "component"
-
-    if catalog:
-        component = next(
-            (
-                c
-                for c in catalog.get("components", [])
-                if c.get("component_id") == existing.get("component_id")
-            ),
-            None,
+        update_data = data.model_dump(
+            exclude_unset=True,
+            exclude_none=True,
+        )
+        if not update_data:
+            return {"message": "No changes provided"}
+        # --------------------------------------------------------
+        # QUANTITY PROTECTION
+        # --------------------------------------------------------
+        if "total_quantity" in update_data:
+            new_total = update_data["total_quantity"]
+            assigned = existing.get(
+                "assigned_quantity",
+                0,
+            )
+            repair = existing.get(
+                "repair_quantity",
+                0,
+            )
+            damaged = existing.get(
+                "damaged_quantity",
+                0,
+            )
+            minimum_required = assigned + repair + damaged
+            if new_total < minimum_required:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Total quantity cannot be less than "
+                        "assigned, repair and damaged quantity."
+                    ),
+                )
+            update_data["available_quantity"] = new_total - assigned - repair - damaged
+        update_data["updated_at"] = datetime.now(timezone.utc)
+        await uniform_stock_write(
+            {
+                "inventory_id": inventory_id,
+            },
+            {
+                "$set": update_data,
+            },
+            session=session,
         )
 
-        if component:
-            component_name = component.get("name", "component")
+        catalog = await db.uniform_catalog.find_one(
+            {"catalog_id": existing["catalog_id"]},
+            {"_id": 0, "name": 1, "components": 1},
+            session=session,
+        )
 
-    uniform_name = catalog.get("name", "uniform") if catalog else "uniform"
+        component_name = "component"
 
-    await notify_all_users(
-        "Uniform Stock Updated",
-        f"{uniform_name} - {component_name} ({existing.get('size', 'size')}) stock was updated.",
-    )
+        if catalog:
+            component = next(
+                (
+                    c
+                    for c in catalog.get("components", [])
+                    if c.get("component_id") == existing.get("component_id")
+                ),
+                None,
+            )
 
-    return {"message": "Inventory updated successfully"}
+            if component:
+                component_name = component.get("name", "component")
+
+        uniform_name = catalog.get("name", "uniform") if catalog else "uniform"
+
+        await queue_notice(
+            "Uniform Stock Updated",
+            f"{uniform_name} - {component_name} ({existing.get('size', 'size')}) stock was updated.",
+        )
+
+        return {"message": "Inventory updated successfully"}
+
+    return await run_uniform_transaction(operation)
 
 
 # ============================================================
@@ -4410,260 +4732,277 @@ async def return_uniform(
     data: ReturnUniformRequest,
     current_user: User = Depends(get_current_user),
 ):
-    """
-    Return selected components from a uniform assignment.
-    Admin / permitted users:
-        Can return components for any member.
-    Normal members:
-        Can return components only from their own assignment.
-    Supports partial and complete returns.
-    """
-    # ========================================================
-    # FIND ASSIGNMENT
-    # ========================================================
-    assignment = await db.member_uniforms.find_one(
-        {
-            "assignment_id": assignment_id,
-        },
-        {
-            "_id": 0,
-        },
-    )
-    if not assignment:
-        raise HTTPException(
-            status_code=404,
-            detail="Assignment not found",
-        )
-    # ========================================================
-    # PERMISSION / OWNERSHIP
-    # ========================================================
-    is_admin = current_user.role == "admin"
-    has_uniform_permission = False
-    try:
-        await require_permission(
-            "uniforms",
-            current_user,
-        )
-        has_uniform_permission = True
-    except HTTPException:
-        has_uniform_permission = False
-    # Normal member can only return their own uniform.
-    if not is_admin and not has_uniform_permission:
-        if assignment.get("user_id") != current_user.user_id:
-            raise HTTPException(
-                status_code=403,
-                detail=("You can only return " "your own uniform"),
-            )
-    # ========================================================
-    # VALIDATE REQUEST
-    # ========================================================
-    if not data.components:
-        raise HTTPException(
-            status_code=400,
-            detail="At least one component must be selected",
-        )
-    components = assignment.get(
-        "components",
-        [],
-    )
-    return_updates = {
-        item.component_id: item.condition_returned for item in data.components
-    }
-    # Prevent duplicate component entries.
-    if len(return_updates) != len(data.components):
-        raise HTTPException(
-            status_code=400,
-            detail="Duplicate component in return request",
-        )
-    returned_any = False
-    # ========================================================
-    # PROCESS RETURNS
-    # ========================================================
-    for component in components:
-        component_id = component.get("component_id")
-        if component_id not in return_updates:
-            continue
-        current_status = component.get("status")
-        # Only assigned or repair components can be returned.
-        if current_status not in [
-            "assigned",
-            "repair",
-        ]:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"{component.get('component_name', 'Component')} "
-                    "is not currently active"
-                ),
-            )
-        inventory_id = component.get("inventory_id")
-        quantity = component.get(
-            "quantity",
-            1,
-        )
-        condition = (return_updates[component_id] or "").strip().lower()
-        # ----------------------------------------------------
-        # VALIDATE CONDITION
-        # ----------------------------------------------------
-        if condition not in [
-            "good",
-            "new",
-            "usable",
-            "damaged",
-            "lost",
-        ]:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "Invalid return condition. "
-                    "Use good, new, usable, damaged, "
-                    "or lost."
-                ),
-            )
-        # ----------------------------------------------------
-        # INVENTORY
-        # ----------------------------------------------------
-        if not inventory_id:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"{component.get('component_name', 'Component')} "
-                    "is not linked to inventory"
-                ),
-            )
-        inventory = await db.uniform_inventory.find_one(
+    async def operation(session, queue_notice):
+        """
+        Return selected components from a uniform assignment.
+        Admin / permitted users:
+            Can return components for any member.
+        Normal members:
+            Can return components only from their own assignment.
+        Supports partial and complete returns.
+        """
+        # ========================================================
+        # FIND ASSIGNMENT
+        # ========================================================
+        assignment = await db.member_uniforms.find_one(
             {
-                "inventory_id": inventory_id,
-            }
+                "assignment_id": assignment_id,
+            },
+            {
+                "_id": 0,
+            },
+            session=session,
         )
-        if not inventory:
+        if not assignment:
             raise HTTPException(
                 status_code=404,
-                detail=(
-                    f"Inventory not found for "
-                    f"{component.get('component_name', 'component')}"
-                ),
+                detail="Assignment not found",
             )
-        # ----------------------------------------------------
-        # INVENTORY MOVEMENT
-        # ----------------------------------------------------
-        inventory_update = {}
-        # Component was assigned and is now being returned.
-        if current_status == "assigned":
-            inventory_update["assigned_quantity"] = -quantity
-        # Component was already moved from assigned
-        # into repair when the repair request was created.
-        elif current_status == "repair":
-            inventory_update["repair_quantity"] = -quantity
-        # ----------------------------------------------------
-        # GOOD / USABLE
-        # ----------------------------------------------------
-        if condition in [
-            "good",
-            "new",
-            "usable",
-        ]:
-            inventory_update["available_quantity"] = quantity
-        # ----------------------------------------------------
-        # DAMAGED
-        # ----------------------------------------------------
-        elif condition == "damaged":
-            inventory_update["damaged_quantity"] = quantity
-        # ----------------------------------------------------
-        # LOST
-        # ----------------------------------------------------
-        elif condition == "lost":
-            # Lost inventory leaves active stock and
-            # does not return to available stock.
-            pass
-        # ----------------------------------------------------
-        # UPDATE INVENTORY
-        # ----------------------------------------------------
-        await db.uniform_inventory.update_one(
-            {
-                "inventory_id": inventory_id,
-            },
-            {
-                "$inc": inventory_update,
-                "$set": {
-                    "updated_at": datetime.now(timezone.utc),
+        # ========================================================
+        # PERMISSION / OWNERSHIP
+        # ========================================================
+        is_admin = current_user.role == "admin"
+        has_uniform_permission = False
+        try:
+            await require_permission(
+                "uniforms",
+                current_user,
+            )
+            has_uniform_permission = True
+        except HTTPException:
+            has_uniform_permission = False
+        # Normal member can only return their own uniform.
+        if not is_admin and not has_uniform_permission:
+            if assignment.get("user_id") != current_user.user_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail=("You can only return " "your own uniform"),
+                )
+        # ========================================================
+        # VALIDATE REQUEST
+        # ========================================================
+        if not data.components:
+            raise HTTPException(
+                status_code=400,
+                detail="At least one component must be selected",
+            )
+        components = assignment.get(
+            "components",
+            [],
+        )
+        return_updates = {
+            item.component_id: item.condition_returned for item in data.components
+        }
+        # Prevent duplicate component entries.
+        if len(return_updates) != len(data.components):
+            raise HTTPException(
+                status_code=400,
+                detail="Duplicate component in return request",
+            )
+        if not set(return_updates).issubset(
+            {c.get("component_id") for c in components}
+        ):
+            raise HTTPException(400, "Unknown return component")
+        returned_any = False
+        # ========================================================
+        # PROCESS RETURNS
+        # ========================================================
+        for component in components:
+            component_id = component.get("component_id")
+            if component_id not in return_updates:
+                continue
+            current_status = component.get("status")
+            # Only assigned or repair components can be returned.
+            if current_status not in [
+                "assigned",
+                "repair",
+            ]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"{component.get('component_name', 'Component')} "
+                        "is not currently active"
+                    ),
+                )
+            inventory_id = component.get("inventory_id")
+            quantity = component.get(
+                "quantity",
+                1,
+            )
+            condition = (return_updates[component_id] or "").strip().lower()
+            # ----------------------------------------------------
+            # VALIDATE CONDITION
+            # ----------------------------------------------------
+            if condition not in [
+                "good",
+                "new",
+                "usable",
+                "damaged",
+                "lost",
+            ]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Invalid return condition. "
+                        "Use good, new, usable, damaged, "
+                        "or lost."
+                    ),
+                )
+            # ----------------------------------------------------
+            # INVENTORY
+            # ----------------------------------------------------
+            if not inventory_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"{component.get('component_name', 'Component')} "
+                        "is not linked to inventory"
+                    ),
+                )
+            inventory = await db.uniform_inventory.find_one(
+                {
+                    "inventory_id": inventory_id,
                 },
-            },
+                session=session,
+            )
+            if not inventory:
+                raise HTTPException(
+                    status_code=404,
+                    detail=(
+                        f"Inventory not found for "
+                        f"{component.get('component_name', 'component')}"
+                    ),
+                )
+            # ----------------------------------------------------
+            # INVENTORY MOVEMENT
+            # ----------------------------------------------------
+            if type(quantity) is not int or quantity < 1:
+                raise HTTPException(409, "Invalid stored quantity")
+            if current_status == "repair":
+                raise HTTPException(
+                    409, "Complete the repair before returning this component"
+                )
+            inventory_update = {}
+            # Component was assigned and is now being returned.
+            if current_status == "assigned":
+                inventory_update["assigned_quantity"] = -quantity
+            # Component was already moved from assigned
+            # into repair when the repair request was created.
+            elif current_status == "repair":
+                inventory_update["repair_quantity"] = -quantity
+            # ----------------------------------------------------
+            # GOOD / USABLE
+            # ----------------------------------------------------
+            if condition in [
+                "good",
+                "new",
+                "usable",
+            ]:
+                inventory_update["available_quantity"] = quantity
+            # ----------------------------------------------------
+            # DAMAGED
+            # ----------------------------------------------------
+            elif condition == "damaged":
+                inventory_update["damaged_quantity"] = quantity
+            # ----------------------------------------------------
+            # LOST
+            # ----------------------------------------------------
+            elif condition == "lost":
+                # Lost inventory leaves active stock and
+                # does not return to available stock.
+                inventory_update["total_quantity"] = -quantity
+            # ----------------------------------------------------
+            # UPDATE INVENTORY
+            # ----------------------------------------------------
+            await uniform_stock_write(
+                {
+                    "inventory_id": inventory_id,
+                },
+                {
+                    "$inc": inventory_update,
+                    "$set": {
+                        "updated_at": datetime.now(timezone.utc),
+                    },
+                },
+                session=session,
+            )
+            # ----------------------------------------------------
+            # UPDATE COMPONENT
+            # ----------------------------------------------------
+            component["status"] = "returned"
+            component["condition_returned"] = condition
+            returned_any = True
+        # ========================================================
+        # NOTHING RETURNED
+        # ========================================================
+        if not returned_any:
+            raise HTTPException(
+                status_code=400,
+                detail=("No active components selected " "for return"),
+            )
+        # ========================================================
+        # ASSIGNMENT STATUS
+        # ========================================================
+        all_returned = all(
+            component.get("status") == "returned" for component in components
         )
-        # ----------------------------------------------------
-        # UPDATE COMPONENT
-        # ----------------------------------------------------
-        component["status"] = "returned"
-        component["condition_returned"] = condition
-        returned_any = True
-    # ========================================================
-    # NOTHING RETURNED
-    # ========================================================
-    if not returned_any:
-        raise HTTPException(
-            status_code=400,
-            detail=("No active components selected " "for return"),
-        )
-    # ========================================================
-    # ASSIGNMENT STATUS
-    # ========================================================
-    all_returned = all(
-        component.get("status") == "returned" for component in components
-    )
-    any_active = any(
-        component.get("status")
-        in [
-            "assigned",
-            "repair",
-        ]
-        for component in components
-    )
-    if all_returned:
-        assignment_status = "returned"
-    elif any_active:
-        assignment_status = "partial"
-    else:
-        assignment_status = "returned"
-    # ========================================================
-    # UPDATE ASSIGNMENT
-    # ========================================================
-    update_data = {
-        "components": components,
-        "assignment_status": assignment_status,
-        "updated_at": datetime.now(timezone.utc),
-    }
-    # Only set return_date when at least one component
-    # has actually been returned.
-    if data.return_date:
-        update_data["return_date"] = data.return_date
-    if data.remarks is not None:
-        update_data["remarks"] = data.remarks
-    await db.member_uniforms.update_one(
-        {
-            "assignment_id": assignment_id,
-        },
-        {
-            "$set": update_data,
-        },
-    )
-    # ========================================================
-    # RESPONSE
-    # ========================================================
-    return {
-        "message": ("Uniform components returned successfully"),
-        "assignment_id": assignment_id,
-        "assignment_status": assignment_status,
-        "returned_components": [
-            {
-                "component_id": component.get("component_id"),
-                "component_name": component.get("component_name"),
-                "condition_returned": component.get("condition_returned"),
-            }
+        any_active = any(
+            component.get("status")
+            in [
+                "assigned",
+                "repair",
+            ]
             for component in components
-            if component.get("status") == "returned"
-            and component.get("component_id") in return_updates
-        ],
-    }
+        )
+        if all_returned:
+            assignment_status = "returned"
+        elif any_active:
+            assignment_status = "partial"
+        else:
+            assignment_status = "returned"
+        # ========================================================
+        # UPDATE ASSIGNMENT
+        # ========================================================
+        update_data = {
+            "components": components,
+            "assignment_status": assignment_status,
+            "updated_at": datetime.now(timezone.utc),
+        }
+        # Only set return_date when at least one component
+        # has actually been returned.
+        if data.return_date:
+            update_data["return_date"] = data.return_date
+        if data.remarks is not None:
+            update_data["remarks"] = data.remarks
+        await db.member_uniforms.update_one(
+            {
+                "assignment_id": assignment_id,
+            },
+            {
+                "$set": update_data,
+            },
+            session=session,
+        )
+        # ========================================================
+        # RESPONSE
+        # ========================================================
+        return {
+            "message": ("Uniform components returned successfully"),
+            "assignment_id": assignment_id,
+            "assignment_status": assignment_status,
+            "returned_components": [
+                {
+                    "component_id": component.get("component_id"),
+                    "component_name": component.get("component_name"),
+                    "condition_returned": component.get("condition_returned"),
+                }
+                for component in components
+                if component.get("status") == "returned"
+                and component.get("component_id") in return_updates
+            ],
+        }
+
+    return await run_uniform_transaction(operation)
 
 
 @api_router.delete("/uniforms/inventory/{inventory_id}")
@@ -4671,45 +5010,68 @@ async def delete_uniform_inventory(
     inventory_id: str,
     current_user: User = Depends(require_admin),
 ):
-    """Delete uniform inventory."""
-    inventory = await db.uniform_inventory.find_one(
-        {
-            "inventory_id": inventory_id,
-        }
-    )
-    if not inventory:
-        raise HTTPException(
-            status_code=404,
-            detail="Inventory not found",
+    async def operation(session, queue_notice):
+        """Delete uniform inventory."""
+        inventory = await db.uniform_inventory.find_one(
+            {
+                "inventory_id": inventory_id,
+            },
+            session=session,
         )
-    assigned = await db.member_uniforms.count_documents(
-        {
-            "components": {
-                "$elemMatch": {
-                    "inventory_id": inventory_id,
-                    "status": {
-                        "$in": [
-                            "assigned",
-                            "repair",
-                        ]
-                    },
+        if not inventory:
+            raise HTTPException(
+                status_code=404,
+                detail="Inventory not found",
+            )
+        if any(
+            inventory.get(k, 0) != 0 for k in ("assigned_quantity", "repair_quantity")
+        ):
+            raise HTTPException(409, "Stock is assigned or under repair")
+        if (
+            await db.member_uniforms.find_one(
+                {"components.inventory_id": inventory_id}, session=session
+            )
+            or await db.uniform_repairs.find_one(
+                {"inventory_id": inventory_id}, session=session
+            )
+            or await db.uniform_purchases.find_one(
+                {"inventory_id": inventory_id}, session=session
+            )
+        ):
+            raise HTTPException(409, "Stock has historical references")
+        assigned = await db.member_uniforms.count_documents(
+            {
+                "components": {
+                    "$elemMatch": {
+                        "inventory_id": inventory_id,
+                        "status": {
+                            "$in": [
+                                "assigned",
+                                "repair",
+                            ]
+                        },
+                    }
                 }
-            }
-        }
-    )
-    if assigned > 0:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Inventory is currently assigned " "to members and cannot be deleted."
-            ),
+            },
+            session=session,
         )
-    await db.uniform_inventory.delete_one(
-        {
-            "inventory_id": inventory_id,
-        }
-    )
-    return {"message": "Inventory deleted successfully"}
+        if assigned > 0:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Inventory is currently assigned "
+                    "to members and cannot be deleted."
+                ),
+            )
+        await db.uniform_inventory.delete_one(
+            {
+                "inventory_id": inventory_id,
+            },
+            session=session,
+        )
+        return {"message": "Inventory deleted successfully"}
+
+    return await run_uniform_transaction(operation)
 
 
 # ============================================================
@@ -4720,314 +5082,326 @@ async def assign_uniform(
     data: AssignUniformRequest,
     current_user: User = Depends(get_current_user),
 ):
-    """
-    Assign a uniform package to a member.
-    Supports:
-    - Full assignment
-    - Partial assignment
-    - Mandatory components
-    - Component-specific sizes
-    - Component-specific payment
-    - Component-specific quantities
-    Inventory is validated completely before stock is changed.
-    """
-    await require_permission("uniforms", current_user)
-    # ========================================================
-    # MEMBER
-    # ========================================================
-    member = await db.users.find_one(
-        {
-            "user_id": data.user_id,
-            "role": {"$ne": "admin"},
-        },
-        {
-            "_id": 0,
-            "user_id": 1,
-            "name": 1,
-        },
-    )
-    if not member:
-        raise HTTPException(
-            status_code=404,
-            detail="Member not found",
-        )
-    # ========================================================
-    # CATALOG
-    # ========================================================
-    catalog = await db.uniform_catalog.find_one(
-        {
-            "catalog_id": data.catalog_id,
-            "active": True,
-        },
-        {
-            "_id": 0,
-        },
-    )
-    if not catalog:
-        raise HTTPException(
-            status_code=404,
-            detail="Uniform catalog not found",
-        )
-    catalog_components = {
-        component["component_id"]: component
-        for component in catalog.get("components", [])
-    }
-    if not catalog_components:
-        raise HTTPException(
-            status_code=400,
-            detail="This uniform package has no components",
-        )
-    # ========================================================
-    # VALIDATE REQUEST
-    # ========================================================
-    if not data.components:
-        raise HTTPException(
-            status_code=400,
-            detail="At least one component is required",
-        )
-    requested_component_ids = set()
-    for requested in data.components:
-        # Prevent duplicate component entries
-        if requested.component_id in requested_component_ids:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Component {requested.component_id} " "was provided more than once"
-                ),
-            )
-        requested_component_ids.add(requested.component_id)
-        component = catalog_components.get(requested.component_id)
-        if not component:
-            raise HTTPException(
-                status_code=400,
-                detail=(f"Invalid component: " f"{requested.component_id}"),
-            )
-        # ----------------------------------------------------
-        # PENDING COMPONENT
-        # ----------------------------------------------------
-        if not requested.assigned:
-            continue
-        # ----------------------------------------------------
-        # ASSIGNED COMPONENT VALIDATION
-        # ----------------------------------------------------
-        if not requested.inventory_id:
-            raise HTTPException(
-                status_code=400,
-                detail=(f"Inventory is required for " f"{component['name']}"),
-            )
-        if not requested.size:
-            raise HTTPException(
-                status_code=400,
-                detail=(f"Size is required for " f"{component['name']}"),
-            )
-        if requested.quantity < 1:
-            raise HTTPException(
-                status_code=400,
-                detail=(f"Quantity must be at least 1 for " f"{component['name']}"),
-            )
-        # ----------------------------------------------------
-        # INVENTORY
-        # ----------------------------------------------------
-        inventory = await db.uniform_inventory.find_one(
+    async def operation(session, queue_notice):
+        """
+        Assign a uniform package to a member.
+        Supports:
+        - Full assignment
+        - Partial assignment
+        - Mandatory components
+        - Component-specific sizes
+        - Component-specific payment
+        - Component-specific quantities
+        Inventory is validated completely before stock is changed.
+        """
+        await require_permission("uniforms", current_user)
+        # ========================================================
+        # MEMBER
+        # ========================================================
+        member = await db.users.find_one(
             {
-                "inventory_id": requested.inventory_id,
-                "catalog_id": data.catalog_id,
-                "component_id": requested.component_id,
+                "user_id": data.user_id,
+                "role": {"$ne": "admin"},
             },
             {
                 "_id": 0,
+                "user_id": 1,
+                "name": 1,
             },
+            session=session,
         )
-        if not inventory:
+        if not member:
             raise HTTPException(
                 status_code=404,
-                detail=(f"Inventory not found for " f"{component['name']}"),
+                detail="Member not found",
             )
-        # ----------------------------------------------------
-        # SIZE
-        # ----------------------------------------------------
-        if requested.size != inventory.get("size"):
-            raise HTTPException(
-                status_code=400,
-                detail=(f"Size mismatch for " f"{component['name']}"),
-            )
-        # ----------------------------------------------------
-        # STOCK
-        # ----------------------------------------------------
-        available_quantity = inventory.get(
-            "available_quantity",
-            0,
-        )
-        if available_quantity < requested.quantity:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Not enough stock for "
-                    f"{component['name']}. "
-                    f"Available: {available_quantity}, "
-                    f"Requested: {requested.quantity}"
-                ),
-            )
-    # ========================================================
-    # DUPLICATE ACTIVE PACKAGE
-    # ========================================================
-    existing = await db.member_uniforms.find_one(
-        {
-            "user_id": data.user_id,
-            "catalog_id": data.catalog_id,
-            "assignment_status": {
-                "$in": [
-                    "pending",
-                    "partial",
-                    "complete",
-                ],
-            },
-        },
-        {
-            "_id": 0,
-        },
-    )
-    if existing:
-        raise HTTPException(
-            status_code=400,
-            detail=("This uniform package is already " "assigned to this member"),
-        )
-    # ========================================================
-    # BUILD ASSIGNMENT COMPONENTS
-    # ========================================================
-    assignment_components = []
-    assigned_components = []
-    mandatory_components = [
-        component
-        for component in catalog.get(
-            "components",
-            [],
-        )
-        if component.get(
-            "is_mandatory",
-            True,
-        )
-    ]
-    for requested in data.components:
-        component = catalog_components[requested.component_id]
-        # ----------------------------------------------------
-        # PENDING
-        # ----------------------------------------------------
-        if not requested.assigned:
-            assignment_component = UniformAssignmentComponent(
-                component_id=component["component_id"],
-                inventory_id=None,
-                component_name=component["name"],
-                size=None,
-                assigned=False,
-                quantity=0,
-                paid=False,
-                condition_given="new",
-                status="pending",
-            )
-            assignment_components.append(assignment_component)
-            continue
-        # ----------------------------------------------------
-        # ASSIGNED
-        # ----------------------------------------------------
-        inventory = await db.uniform_inventory.find_one(
+        # ========================================================
+        # CATALOG
+        # ========================================================
+        catalog = await db.uniform_catalog.find_one(
             {
-                "inventory_id": requested.inventory_id,
                 "catalog_id": data.catalog_id,
-                "component_id": requested.component_id,
+                "active": True,
             },
             {
                 "_id": 0,
             },
+            session=session,
         )
-        assignment_component = UniformAssignmentComponent(
-            component_id=component["component_id"],
-            inventory_id=inventory["inventory_id"],
-            component_name=component["name"],
-            size=requested.size,
-            assigned=True,
-            quantity=requested.quantity,
-            paid=requested.paid,
-            condition_given=(requested.condition_given),
-            status="assigned",
-        )
-        assignment_components.append(assignment_component)
-        assigned_components.append(assignment_component)
-    # ========================================================
-    # MANDATORY COMPONENT STATUS
-    # ========================================================
-    assigned_component_ids = {
-        component.component_id for component in assigned_components
-    }
-    mandatory_complete = all(
-        component["component_id"] in assigned_component_ids
-        for component in mandatory_components
-    )
-    if mandatory_complete:
-        assignment_status = "complete"
-    elif assigned_components:
-        assignment_status = "partial"
-    else:
-        assignment_status = "pending"
-    # ========================================================
-    # PAYMENT STATUS
-    # ========================================================
-    if not assigned_components:
-        payment_status = "unpaid"
-    elif all(component.paid for component in assigned_components):
-        payment_status = "paid"
-    elif any(component.paid for component in assigned_components):
-        payment_status = "partial"
-    else:
-        payment_status = "unpaid"
-    # ========================================================
-    # UPDATE INVENTORY
-    # ========================================================
-    #
-    # All validation has already succeeded above.
-    #
-    for component in assigned_components:
-        if not component.inventory_id:
-            continue
-        result = await db.uniform_inventory.update_one(
+        if not catalog:
+            raise HTTPException(
+                status_code=404,
+                detail="Uniform catalog not found",
+            )
+        catalog_components = {
+            component["component_id"]: component
+            for component in catalog.get("components", [])
+        }
+        if not catalog_components:
+            raise HTTPException(
+                status_code=400,
+                detail="This uniform package has no components",
+            )
+        # ========================================================
+        # VALIDATE REQUEST
+        # ========================================================
+        if not data.components:
+            raise HTTPException(
+                status_code=400,
+                detail="At least one component is required",
+            )
+        requested_component_ids = set()
+        for requested in data.components:
+            # Prevent duplicate component entries
+            if requested.component_id in requested_component_ids:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Component {requested.component_id} "
+                        "was provided more than once"
+                    ),
+                )
+            requested_component_ids.add(requested.component_id)
+            component = catalog_components.get(requested.component_id)
+            if not component:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(f"Invalid component: " f"{requested.component_id}"),
+                )
+            # ----------------------------------------------------
+            # PENDING COMPONENT
+            # ----------------------------------------------------
+            if not requested.assigned:
+                continue
+            # ----------------------------------------------------
+            # ASSIGNED COMPONENT VALIDATION
+            # ----------------------------------------------------
+            if not requested.inventory_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(f"Inventory is required for " f"{component['name']}"),
+                )
+            if not requested.size:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(f"Size is required for " f"{component['name']}"),
+                )
+            if requested.quantity < 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(f"Quantity must be at least 1 for " f"{component['name']}"),
+                )
+            # ----------------------------------------------------
+            # INVENTORY
+            # ----------------------------------------------------
+            inventory = await db.uniform_inventory.find_one(
+                {
+                    "inventory_id": requested.inventory_id,
+                    "catalog_id": data.catalog_id,
+                    "component_id": requested.component_id,
+                },
+                {
+                    "_id": 0,
+                },
+                session=session,
+            )
+            if not inventory:
+                raise HTTPException(
+                    status_code=404,
+                    detail=(f"Inventory not found for " f"{component['name']}"),
+                )
+            # ----------------------------------------------------
+            # SIZE
+            # ----------------------------------------------------
+            if requested.size != inventory.get("size"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(f"Size mismatch for " f"{component['name']}"),
+                )
+            # ----------------------------------------------------
+            # STOCK
+            # ----------------------------------------------------
+            available_quantity = inventory.get(
+                "available_quantity",
+                0,
+            )
+            if available_quantity < requested.quantity:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Not enough stock for "
+                        f"{component['name']}. "
+                        f"Available: {available_quantity}, "
+                        f"Requested: {requested.quantity}"
+                    ),
+                )
+        # ========================================================
+        # DUPLICATE ACTIVE PACKAGE
+        # ========================================================
+        existing = await db.member_uniforms.find_one(
             {
-                "inventory_id": component.inventory_id,
-                "available_quantity": {
-                    "$gte": component.quantity,
+                "user_id": data.user_id,
+                "catalog_id": data.catalog_id,
+                "assignment_status": {
+                    "$in": [
+                        "pending",
+                        "partial",
+                        "complete",
+                    ],
                 },
             },
             {
-                "$inc": {
-                    "available_quantity": -component.quantity,
-                    "assigned_quantity": component.quantity,
-                },
-                "$set": {
-                    "updated_at": datetime.now(timezone.utc),
-                },
+                "_id": 0,
             },
+            session=session,
         )
-    if result.modified_count != 1:
-        raise HTTPException(
-            status_code=400,
-            detail="Inventory changed or insufficient stock",
+        if existing:
+            raise HTTPException(
+                status_code=400,
+                detail=("This uniform package is already " "assigned to this member"),
+            )
+        # ========================================================
+        # BUILD ASSIGNMENT COMPONENTS
+        # ========================================================
+        assignment_components = []
+        assigned_components = []
+        mandatory_components = [
+            component
+            for component in catalog.get(
+                "components",
+                [],
+            )
+            if component.get(
+                "is_mandatory",
+                True,
+            )
+        ]
+        for requested in data.components:
+            component = catalog_components[requested.component_id]
+            # ----------------------------------------------------
+            # PENDING
+            # ----------------------------------------------------
+            if not requested.assigned:
+                assignment_component = UniformAssignmentComponent(
+                    component_id=component["component_id"],
+                    inventory_id=None,
+                    component_name=component["name"],
+                    size=None,
+                    assigned=False,
+                    quantity=0,
+                    paid=False,
+                    condition_given="new",
+                    status="pending",
+                )
+                assignment_components.append(assignment_component)
+                continue
+            # ----------------------------------------------------
+            # ASSIGNED
+            # ----------------------------------------------------
+            inventory = await db.uniform_inventory.find_one(
+                {
+                    "inventory_id": requested.inventory_id,
+                    "catalog_id": data.catalog_id,
+                    "component_id": requested.component_id,
+                },
+                {
+                    "_id": 0,
+                },
+                session=session,
+            )
+            assignment_component = UniformAssignmentComponent(
+                component_id=component["component_id"],
+                inventory_id=inventory["inventory_id"],
+                component_name=component["name"],
+                size=requested.size,
+                assigned=True,
+                quantity=requested.quantity,
+                paid=requested.paid,
+                condition_given=(requested.condition_given),
+                status="assigned",
+            )
+            assignment_components.append(assignment_component)
+            assigned_components.append(assignment_component)
+        # ========================================================
+        # MANDATORY COMPONENT STATUS
+        # ========================================================
+        assigned_component_ids = {
+            component.component_id for component in assigned_components
+        }
+        mandatory_complete = all(
+            component["component_id"] in assigned_component_ids
+            for component in mandatory_components
         )
-    # ========================================================
-    # CREATE ASSIGNMENT
-    # ========================================================
-    assignment = MemberUniform(
-        user_id=data.user_id,
-        catalog_id=data.catalog_id,
-        uniform_name=catalog["name"],
-        components=assignment_components,
-        assignment_status=assignment_status,
-        payment_status=payment_status,
-        member_notes=data.member_notes,
-        assigned_date=data.assigned_date,
-        assigned_by=current_user.user_id,
-        remarks=data.remarks,
-    )
-    await db.member_uniforms.insert_one(assignment.model_dump())
-    return assignment
+        if mandatory_complete:
+            assignment_status = "complete"
+        elif assigned_components:
+            assignment_status = "partial"
+        else:
+            assignment_status = "pending"
+        # ========================================================
+        # PAYMENT STATUS
+        # ========================================================
+        if not assigned_components:
+            payment_status = "unpaid"
+        elif all(component.paid for component in assigned_components):
+            payment_status = "paid"
+        elif any(component.paid for component in assigned_components):
+            payment_status = "partial"
+        else:
+            payment_status = "unpaid"
+        # ========================================================
+        # UPDATE INVENTORY
+        # ========================================================
+        #
+        # All validation has already succeeded above.
+        #
+        if not assigned_components:
+            raise HTTPException(400, "Select at least one assigned component")
+        for component in assigned_components:
+            if not component.inventory_id:
+                continue
+            result = await uniform_stock_write(
+                {
+                    "inventory_id": component.inventory_id,
+                    "available_quantity": {
+                        "$gte": component.quantity,
+                    },
+                },
+                {
+                    "$inc": {
+                        "available_quantity": -component.quantity,
+                        "assigned_quantity": component.quantity,
+                    },
+                    "$set": {
+                        "updated_at": datetime.now(timezone.utc),
+                    },
+                },
+                session=session,
+            )
+            if result.modified_count != 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Inventory changed or insufficient stock",
+                )
+        # ========================================================
+        # CREATE ASSIGNMENT
+        # ========================================================
+        assignment = MemberUniform(
+            user_id=data.user_id,
+            catalog_id=data.catalog_id,
+            uniform_name=catalog["name"],
+            components=assignment_components,
+            assignment_status=assignment_status,
+            payment_status=payment_status,
+            member_notes=data.member_notes,
+            assigned_date=data.assigned_date,
+            assigned_by=current_user.user_id,
+            remarks=data.remarks,
+        )
+        await db.member_uniforms.insert_one(assignment.model_dump(), session=session)
+        return assignment
+
+    return await run_uniform_transaction(operation)
 
 
 # ============================================================
@@ -5612,163 +5986,175 @@ async def create_uniform_repair(
     data: CreateRepairRequest,
     current_user: User = Depends(get_current_user),
 ):
-    """
-    Create a repair request for an assigned uniform component.
-    Normal members:
-        Can request repair only for their own uniforms.
-    Admin / permitted uniform users:
-        Can create repair requests for members.
-    """
-    # --------------------------------------------------------
-    # FIND ASSIGNMENT
-    # --------------------------------------------------------
-    assignment = await db.member_uniforms.find_one(
-        {
-            "assignment_id": data.assignment_id,
-        },
-        {
-            "_id": 0,
-        },
-    )
-    if not assignment:
-        raise HTTPException(
-            status_code=404,
-            detail="Uniform assignment not found",
+    async def operation(session, queue_notice):
+        """
+        Create a repair request for an assigned uniform component.
+        Normal members:
+            Can request repair only for their own uniforms.
+        Admin / permitted uniform users:
+            Can create repair requests for members.
+        """
+        # --------------------------------------------------------
+        # FIND ASSIGNMENT
+        # --------------------------------------------------------
+        assignment = await db.member_uniforms.find_one(
+            {
+                "assignment_id": data.assignment_id,
+            },
+            {
+                "_id": 0,
+            },
+            session=session,
         )
-    # --------------------------------------------------------
-    # PERMISSION / OWNERSHIP
-    # --------------------------------------------------------
-    is_admin = current_user.role == "admin"
-    has_uniform_permission = False
-    try:
-        await require_permission("uniforms", current_user)
-        has_uniform_permission = True
-    except HTTPException:
-        has_uniform_permission = False
-    # Normal member can only request repair for own uniform.
-    if not is_admin and not has_uniform_permission:
-        if assignment.get("user_id") != current_user.user_id:
+        if not assignment:
             raise HTTPException(
-                status_code=403,
-                detail="You can only request repair for your own uniform",
+                status_code=404,
+                detail="Uniform assignment not found",
             )
-    # --------------------------------------------------------
-    # FIND COMPONENT
-    # --------------------------------------------------------
-    components = assignment.get("components", [])
-    component = next(
-        (item for item in components if item.get("component_id") == data.component_id),
-        None,
-    )
-    if not component:
-        raise HTTPException(
-            status_code=404,
-            detail="Uniform component not found in assignment",
+        # --------------------------------------------------------
+        # PERMISSION / OWNERSHIP
+        # --------------------------------------------------------
+        is_admin = current_user.role == "admin"
+        has_uniform_permission = False
+        try:
+            await require_permission("uniforms", current_user)
+            has_uniform_permission = True
+        except HTTPException:
+            has_uniform_permission = False
+        # Normal member can only request repair for own uniform.
+        if not is_admin and not has_uniform_permission:
+            if assignment.get("user_id") != current_user.user_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="You can only request repair for your own uniform",
+                )
+        # --------------------------------------------------------
+        # FIND COMPONENT
+        # --------------------------------------------------------
+        components = assignment.get("components", [])
+        component = next(
+            (
+                item
+                for item in components
+                if item.get("component_id") == data.component_id
+            ),
+            None,
         )
-    # --------------------------------------------------------
-    # VALIDATE COMPONENT STATUS
-    # --------------------------------------------------------
-    if component.get("status") not in [
-        "assigned",
-    ]:
-        raise HTTPException(
-            status_code=400,
-            detail="Only an assigned uniform can be sent for repair",
-        )
-    # --------------------------------------------------------
-    # INVENTORY
-    # --------------------------------------------------------
-    inventory_id = component.get("inventory_id")
-    if not inventory_id:
-        raise HTTPException(
-            status_code=400,
-            detail="This uniform component is not linked to inventory",
-        )
-    inventory = await db.uniform_inventory.find_one(
-        {
-            "inventory_id": inventory_id,
-        },
-        {
-            "_id": 0,
-        },
-    )
-    if not inventory:
-        raise HTTPException(
-            status_code=404,
-            detail="Inventory record not found",
-        )
-    # --------------------------------------------------------
-    # PREVENT DUPLICATE ACTIVE REPAIR
-    # --------------------------------------------------------
-    existing = await db.uniform_repairs.find_one(
-        {
-            "assignment_id": data.assignment_id,
-            "component_id": data.component_id,
-            "status": {
-                "$in": [
-                    "pending",
-                    "in_progress",
-                ]
+        if not component:
+            raise HTTPException(
+                status_code=404,
+                detail="Uniform component not found in assignment",
+            )
+        # --------------------------------------------------------
+        # VALIDATE COMPONENT STATUS
+        # --------------------------------------------------------
+        if component.get("status") not in [
+            "assigned",
+        ]:
+            raise HTTPException(
+                status_code=400,
+                detail="Only an assigned uniform can be sent for repair",
+            )
+        # --------------------------------------------------------
+        # INVENTORY
+        # --------------------------------------------------------
+        inventory_id = component.get("inventory_id")
+        if not inventory_id:
+            raise HTTPException(
+                status_code=400,
+                detail="This uniform component is not linked to inventory",
+            )
+        inventory = await db.uniform_inventory.find_one(
+            {
+                "inventory_id": inventory_id,
             },
-        }
-    )
-    if existing:
-        raise HTTPException(
-            status_code=400,
-            detail="A repair request already exists for this uniform component",
+            {
+                "_id": 0,
+            },
+            session=session,
         )
-    # --------------------------------------------------------
-    # CREATE REPAIR
-    # --------------------------------------------------------
-    repair = UniformRepair(
-        assignment_id=data.assignment_id,
-        catalog_id=assignment["catalog_id"],
-        component_id=data.component_id,
-        inventory_id=inventory_id,
-        user_id=assignment["user_id"],
-        issue=data.issue.strip(),
-        description=data.description.strip() if data.description else None,
-        priority=data.priority.lower(),
-        status="pending",
-        created_by=current_user.user_id,
-    )
-    await db.uniform_repairs.insert_one(repair.model_dump())
-    # --------------------------------------------------------
-    # MOVE COMPONENT TO REPAIR
-    # --------------------------------------------------------
-    quantity = component.get("quantity", 1)
-    for item in components:
-        if item.get("component_id") == data.component_id:
-            item["status"] = "repair"
-    await db.member_uniforms.update_one(
-        {
-            "assignment_id": data.assignment_id,
-        },
-        {
-            "$set": {
-                "components": components,
-                "updated_at": datetime.now(timezone.utc),
-            }
-        },
-    )
-    # --------------------------------------------------------
-    # UPDATE INVENTORY
-    # --------------------------------------------------------
-    await db.uniform_inventory.update_one(
-        {
-            "inventory_id": inventory_id,
-        },
-        {
-            "$inc": {
-                "assigned_quantity": -quantity,
-                "repair_quantity": quantity,
+        if not inventory:
+            raise HTTPException(
+                status_code=404,
+                detail="Inventory record not found",
+            )
+        # --------------------------------------------------------
+        # PREVENT DUPLICATE ACTIVE REPAIR
+        # --------------------------------------------------------
+        existing = await db.uniform_repairs.find_one(
+            {
+                "assignment_id": data.assignment_id,
+                "component_id": data.component_id,
+                "status": {
+                    "$in": [
+                        "pending",
+                        "in_progress",
+                    ]
+                },
             },
-            "$set": {
-                "updated_at": datetime.now(timezone.utc),
+            session=session,
+        )
+        if existing:
+            raise HTTPException(
+                status_code=400,
+                detail="A repair request already exists for this uniform component",
+            )
+        # --------------------------------------------------------
+        # CREATE REPAIR
+        # --------------------------------------------------------
+        repair = UniformRepair(
+            assignment_id=data.assignment_id,
+            catalog_id=assignment["catalog_id"],
+            component_id=data.component_id,
+            inventory_id=inventory_id,
+            user_id=assignment["user_id"],
+            issue=data.issue.strip(),
+            description=data.description.strip() if data.description else None,
+            priority=data.priority.lower(),
+            status="pending",
+            created_by=current_user.user_id,
+        )
+        await db.uniform_repairs.insert_one(repair.model_dump(), session=session)
+        # --------------------------------------------------------
+        # MOVE COMPONENT TO REPAIR
+        # --------------------------------------------------------
+        quantity = component.get("quantity", 1)
+        for item in components:
+            if item.get("component_id") == data.component_id:
+                item["status"] = "repair"
+        await db.member_uniforms.update_one(
+            {
+                "assignment_id": data.assignment_id,
             },
-        },
-    )
-    return repair
+            {
+                "$set": {
+                    "components": components,
+                    "updated_at": datetime.now(timezone.utc),
+                }
+            },
+            session=session,
+        )
+        # --------------------------------------------------------
+        # UPDATE INVENTORY
+        # --------------------------------------------------------
+        await uniform_stock_write(
+            {
+                "inventory_id": inventory_id,
+            },
+            {
+                "$inc": {
+                    "assigned_quantity": -quantity,
+                    "repair_quantity": quantity,
+                },
+                "$set": {
+                    "updated_at": datetime.now(timezone.utc),
+                },
+            },
+            session=session,
+        )
+        return repair
+
+    return await run_uniform_transaction(operation)
 
 
 @api_router.get("/uniforms/repairs")
@@ -5919,94 +6305,104 @@ async def update_uniform_repair(
     data: UpdateRepairRequest,
     current_user: User = Depends(get_current_user),
 ):
-    """
-    Update an existing uniform repair.
-    Admin / permitted uniform users can:
-    - Change repair status
-    - Set repair cost
-    - Add remarks
-    - Add resolution message
-    - Set completed date
-    The actual inventory movement is handled when the repair
-    is completed through the complete endpoint.
-    """
-    await require_permission("uniforms", current_user)
-    # --------------------------------------------------------
-    # FIND REPAIR
-    # --------------------------------------------------------
-    repair = await db.uniform_repairs.find_one(
-        {
-            "repair_id": repair_id,
-        },
-        {
-            "_id": 0,
-        },
-    )
-    if not repair:
-        raise HTTPException(
-            status_code=404,
-            detail="Repair not found",
+    async def operation(session, queue_notice):
+        """
+        Update an existing uniform repair.
+        Admin / permitted uniform users can:
+        - Change repair status
+        - Set repair cost
+        - Add remarks
+        - Add resolution message
+        - Set completed date
+        The actual inventory movement is handled when the repair
+        is completed through the complete endpoint.
+        """
+        await require_permission("uniforms", current_user)
+        # --------------------------------------------------------
+        # FIND REPAIR
+        # --------------------------------------------------------
+        repair = await db.uniform_repairs.find_one(
+            {
+                "repair_id": repair_id,
+            },
+            {
+                "_id": 0,
+            },
+            session=session,
         )
-    # --------------------------------------------------------
-    # VALIDATE STATUS
-    # --------------------------------------------------------
-    allowed_statuses = {
-        "pending",
-        "in_progress",
-        "completed",
-    }
-    if data.status not in allowed_statuses:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Invalid repair status. " "Use pending, in_progress, or completed."
-            ),
+        if not repair:
+            raise HTTPException(
+                status_code=404,
+                detail="Repair not found",
+            )
+        # --------------------------------------------------------
+        # VALIDATE STATUS
+        # --------------------------------------------------------
+        if repair.get("status") == "completed" and data.status != "completed":
+            raise HTTPException(409, "Completed repairs cannot be reopened")
+        allowed_statuses = {
+            "pending",
+            "in_progress",
+            "completed",
+        }
+        if data.status not in allowed_statuses:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Invalid repair status. " "Use pending, in_progress, or completed."
+                ),
+            )
+        # --------------------------------------------------------
+        # PREVENT MANUAL COMPLETION THROUGH THIS ENDPOINT
+        # --------------------------------------------------------
+        if data.status == "completed" and repair.get("status") != "completed":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Use the complete repair action to mark " "a repair as completed."
+                ),
+            )
+        # --------------------------------------------------------
+        # BUILD UPDATE
+        # --------------------------------------------------------
+        update_data = {
+            "status": data.status,
+            "repair_cost": data.repair_cost or 0,
+            "updated_at": datetime.now(timezone.utc),
+        }
+        if data.remarks is not None:
+            update_data["notes"] = data.remarks.strip()
+        if data.resolution_message is not None:
+            update_data["resolution_message"] = data.resolution_message.strip()
+        if data.completed_date is not None:
+            update_data["completed_date"] = data.completed_date
+        # --------------------------------------------------------
+        # SAVE
+        # --------------------------------------------------------
+        await db.uniform_repairs.update_one(
+            {
+                "repair_id": repair_id,
+            },
+            {
+                "$set": update_data,
+            },
+            session=session,
         )
-    # --------------------------------------------------------
-    # PREVENT MANUAL COMPLETION THROUGH THIS ENDPOINT
-    # --------------------------------------------------------
-    if data.status == "completed" and repair.get("status") != "completed":
-        raise HTTPException(
-            status_code=400,
-            detail=("Use the complete repair action to mark " "a repair as completed."),
+        updated = await db.uniform_repairs.find_one(
+            {
+                "repair_id": repair_id,
+            },
+            {
+                "_id": 0,
+            },
+            session=session,
         )
-    # --------------------------------------------------------
-    # BUILD UPDATE
-    # --------------------------------------------------------
-    update_data = {
-        "status": data.status,
-        "repair_cost": data.repair_cost or 0,
-        "updated_at": datetime.now(timezone.utc),
-    }
-    if data.remarks is not None:
-        update_data["notes"] = data.remarks.strip()
-    if data.resolution_message is not None:
-        update_data["resolution_message"] = data.resolution_message.strip()
-    if data.completed_date is not None:
-        update_data["completed_date"] = data.completed_date
-    # --------------------------------------------------------
-    # SAVE
-    # --------------------------------------------------------
-    await db.uniform_repairs.update_one(
-        {
-            "repair_id": repair_id,
-        },
-        {
-            "$set": update_data,
-        },
-    )
-    updated = await db.uniform_repairs.find_one(
-        {
-            "repair_id": repair_id,
-        },
-        {
-            "_id": 0,
-        },
-    )
-    return {
-        "message": "Repair updated successfully",
-        "repair": updated,
-    }
+        return {
+            "message": "Repair updated successfully",
+            "repair": updated,
+        }
+
+    return await run_uniform_transaction(operation)
 
 
 # ============================================================
@@ -6018,220 +6414,230 @@ async def complete_uniform_repair(
     data: Optional[UpdateRepairRequest] = None,
     current_user: User = Depends(get_current_user),
 ):
-    """
-    Complete a uniform repair.
-    This performs the actual workflow:
-    Repair:
-        pending / in_progress
-            ↓
-        completed
-    Assignment component:
-        repair
-            ↓
-        assigned
-    Inventory:
-        repair_quantity decreases
-        assigned_quantity increases
-    Also stores:
-    - resolution message
-    - repair cost
-    - completed by
-    - completed date
-    """
-    await require_permission("uniforms", current_user)
-    # --------------------------------------------------------
-    # FIND REPAIR
-    # --------------------------------------------------------
-    repair = await db.uniform_repairs.find_one(
-        {
-            "repair_id": repair_id,
-        },
-        {
-            "_id": 0,
-        },
-    )
-    if not repair:
-        raise HTTPException(
-            status_code=404,
-            detail="Repair not found",
+    async def operation(session, queue_notice):
+        """
+        Complete a uniform repair.
+        This performs the actual workflow:
+        Repair:
+            pending / in_progress
+                ↓
+            completed
+        Assignment component:
+            repair
+                ↓
+            assigned
+        Inventory:
+            repair_quantity decreases
+            assigned_quantity increases
+        Also stores:
+        - resolution message
+        - repair cost
+        - completed by
+        - completed date
+        """
+        await require_permission("uniforms", current_user)
+        # --------------------------------------------------------
+        # FIND REPAIR
+        # --------------------------------------------------------
+        repair = await db.uniform_repairs.find_one(
+            {
+                "repair_id": repair_id,
+            },
+            {
+                "_id": 0,
+            },
+            session=session,
         )
-    # --------------------------------------------------------
-    # PREVENT DUPLICATE COMPLETION
-    # --------------------------------------------------------
-    if repair.get("status") == "completed":
-        raise HTTPException(
-            status_code=400,
-            detail="Repair is already completed",
+        if not repair:
+            raise HTTPException(
+                status_code=404,
+                detail="Repair not found",
+            )
+        # --------------------------------------------------------
+        # PREVENT DUPLICATE COMPLETION
+        # --------------------------------------------------------
+        if repair.get("status") == "completed":
+            raise HTTPException(
+                status_code=400,
+                detail="Repair is already completed",
+            )
+        # --------------------------------------------------------
+        # FIND ASSIGNMENT
+        # --------------------------------------------------------
+        assignment = await db.member_uniforms.find_one(
+            {
+                "assignment_id": repair["assignment_id"],
+            },
+            {
+                "_id": 0,
+            },
+            session=session,
         )
-    # --------------------------------------------------------
-    # FIND ASSIGNMENT
-    # --------------------------------------------------------
-    assignment = await db.member_uniforms.find_one(
-        {
-            "assignment_id": repair["assignment_id"],
-        },
-        {
-            "_id": 0,
-        },
-    )
-    if not assignment:
-        raise HTTPException(
-            status_code=404,
-            detail="Assignment not found",
+        if not assignment:
+            raise HTTPException(
+                status_code=404,
+                detail="Assignment not found",
+            )
+        # --------------------------------------------------------
+        # FIND COMPONENT
+        # --------------------------------------------------------
+        components = assignment.get(
+            "components",
+            [],
         )
-    # --------------------------------------------------------
-    # FIND COMPONENT
-    # --------------------------------------------------------
-    components = assignment.get(
-        "components",
-        [],
-    )
-    repaired_component = None
-    for component in components:
-        if (
-            component.get("component_id") == repair["component_id"]
-            and component.get("status") == "repair"
-        ):
-            repaired_component = component
-            break
-    # --------------------------------------------------------
-    # FALLBACK BY INVENTORY ID
-    # --------------------------------------------------------
-    if not repaired_component:
+        repaired_component = None
         for component in components:
             if (
-                component.get("inventory_id") == repair["inventory_id"]
+                component.get("component_id") == repair["component_id"]
                 and component.get("status") == "repair"
             ):
                 repaired_component = component
                 break
-    if not repaired_component:
-        raise HTTPException(
-            status_code=404,
-            detail=(
-                "Repair component not found in assignment "
-                "or it is no longer in repair status"
-            ),
-        )
-    # --------------------------------------------------------
-    # FIND INVENTORY
-    # --------------------------------------------------------
-    inventory = await db.uniform_inventory.find_one(
-        {
-            "inventory_id": repair["inventory_id"],
-        },
-        {
-            "_id": 0,
-        },
-    )
-    if not inventory:
-        raise HTTPException(
-            status_code=404,
-            detail="Inventory not found",
-        )
-    # --------------------------------------------------------
-    # QUANTITY
-    # --------------------------------------------------------
-    quantity = repaired_component.get(
-        "quantity",
-        1,
-    )
-    if quantity < 1:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid repair quantity",
-        )
-    # --------------------------------------------------------
-    # UPDATE COMPONENT
-    # --------------------------------------------------------
-    for component in components:
-        if (
-            component.get("component_id") == repaired_component.get("component_id")
-            and component.get("status") == "repair"
-        ):
-            component["status"] = "assigned"
-    # --------------------------------------------------------
-    # UPDATE ASSIGNMENT
-    # --------------------------------------------------------
-    await db.member_uniforms.update_one(
-        {
-            "assignment_id": assignment["assignment_id"],
-        },
-        {
-            "$set": {
-                "components": components,
-                "updated_at": datetime.now(timezone.utc),
-            }
-        },
-    )
-    # --------------------------------------------------------
-    # UPDATE INVENTORY
-    # --------------------------------------------------------
-    await db.uniform_inventory.update_one(
-        {
-            "inventory_id": repair["inventory_id"],
-        },
-        {
-            "$inc": {
-                "repair_quantity": -quantity,
-                "assigned_quantity": quantity,
+        # --------------------------------------------------------
+        # FALLBACK BY INVENTORY ID
+        # --------------------------------------------------------
+        if not repaired_component:
+            for component in components:
+                if (
+                    component.get("inventory_id") == repair["inventory_id"]
+                    and component.get("status") == "repair"
+                ):
+                    repaired_component = component
+                    break
+        if not repaired_component:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    "Repair component not found in assignment "
+                    "or it is no longer in repair status"
+                ),
+            )
+        # --------------------------------------------------------
+        # FIND INVENTORY
+        # --------------------------------------------------------
+        inventory = await db.uniform_inventory.find_one(
+            {
+                "inventory_id": repair["inventory_id"],
             },
-            "$set": {
-                "updated_at": datetime.now(timezone.utc),
+            {
+                "_id": 0,
             },
-        },
-    )
-    # --------------------------------------------------------
-    # REPAIR COMPLETION DATA
-    # --------------------------------------------------------
-    completed_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    repair_update = {
-        "status": "completed",
-        "completed_by": current_user.user_id,
-        "completed_date": completed_date,
-        "updated_at": datetime.now(timezone.utc),
-    }
-    # --------------------------------------------------------
-    # OPTIONAL COMPLETION MESSAGE / COST
-    # --------------------------------------------------------
-    if data is not None:
-        if data.repair_cost is not None:
-            repair_update["repair_cost"] = data.repair_cost
-        if data.remarks is not None:
-            repair_update["notes"] = data.remarks.strip()
-        if data.resolution_message is not None:
-            repair_update["resolution_message"] = data.resolution_message.strip()
-        if data.completed_date:
-            repair_update["completed_date"] = data.completed_date
-    # --------------------------------------------------------
-    # SAVE REPAIR
-    # --------------------------------------------------------
-    await db.uniform_repairs.update_one(
-        {
+            session=session,
+        )
+        if not inventory:
+            raise HTTPException(
+                status_code=404,
+                detail="Inventory not found",
+            )
+        # --------------------------------------------------------
+        # QUANTITY
+        # --------------------------------------------------------
+        quantity = repaired_component.get(
+            "quantity",
+            1,
+        )
+        if quantity < 1:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid repair quantity",
+            )
+        # --------------------------------------------------------
+        # UPDATE COMPONENT
+        # --------------------------------------------------------
+        for component in components:
+            if (
+                component.get("component_id") == repaired_component.get("component_id")
+                and component.get("status") == "repair"
+            ):
+                component["status"] = "assigned"
+        # --------------------------------------------------------
+        # UPDATE ASSIGNMENT
+        # --------------------------------------------------------
+        await db.member_uniforms.update_one(
+            {
+                "assignment_id": assignment["assignment_id"],
+            },
+            {
+                "$set": {
+                    "components": components,
+                    "updated_at": datetime.now(timezone.utc),
+                }
+            },
+            session=session,
+        )
+        # --------------------------------------------------------
+        # UPDATE INVENTORY
+        # --------------------------------------------------------
+        await uniform_stock_write(
+            {
+                "inventory_id": repair["inventory_id"],
+            },
+            {
+                "$inc": {
+                    "repair_quantity": -quantity,
+                    "assigned_quantity": quantity,
+                },
+                "$set": {
+                    "updated_at": datetime.now(timezone.utc),
+                },
+            },
+            session=session,
+        )
+        # --------------------------------------------------------
+        # REPAIR COMPLETION DATA
+        # --------------------------------------------------------
+        completed_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        repair_update = {
+            "status": "completed",
+            "completed_by": current_user.user_id,
+            "completed_date": completed_date,
+            "updated_at": datetime.now(timezone.utc),
+        }
+        # --------------------------------------------------------
+        # OPTIONAL COMPLETION MESSAGE / COST
+        # --------------------------------------------------------
+        if data is not None:
+            if data.repair_cost is not None:
+                repair_update["repair_cost"] = data.repair_cost
+            if data.remarks is not None:
+                repair_update["notes"] = data.remarks.strip()
+            if data.resolution_message is not None:
+                repair_update["resolution_message"] = data.resolution_message.strip()
+            if data.completed_date:
+                repair_update["completed_date"] = data.completed_date
+        # --------------------------------------------------------
+        # SAVE REPAIR
+        # --------------------------------------------------------
+        await db.uniform_repairs.update_one(
+            {
+                "repair_id": repair_id,
+            },
+            {
+                "$set": repair_update,
+            },
+            session=session,
+        )
+        # --------------------------------------------------------
+        # RETURN
+        # --------------------------------------------------------
+        updated_repair = await db.uniform_repairs.find_one(
+            {
+                "repair_id": repair_id,
+            },
+            {
+                "_id": 0,
+            },
+            session=session,
+        )
+        return {
+            "message": "Repair completed successfully",
             "repair_id": repair_id,
-        },
-        {
-            "$set": repair_update,
-        },
-    )
-    # --------------------------------------------------------
-    # RETURN
-    # --------------------------------------------------------
-    updated_repair = await db.uniform_repairs.find_one(
-        {
-            "repair_id": repair_id,
-        },
-        {
-            "_id": 0,
-        },
-    )
-    return {
-        "message": "Repair completed successfully",
-        "repair_id": repair_id,
-        "inventory_id": repair["inventory_id"],
-        "quantity": quantity,
-        "repair": updated_repair,
-    }
+            "inventory_id": repair["inventory_id"],
+            "quantity": quantity,
+            "repair": updated_repair,
+        }
+
+    return await run_uniform_transaction(operation)
 
 
 @api_router.delete("/uniforms/repair/{repair_id}")
@@ -6239,30 +6645,35 @@ async def delete_uniform_repair(
     repair_id: str,
     current_user: User = Depends(require_admin),
 ):
-    """Delete a uniform repair."""
-    repair = await db.uniform_repairs.find_one(
-        {
-            "repair_id": repair_id,
-        }
-    )
-    if not repair:
-        raise HTTPException(
-            status_code=404,
-            detail="Repair not found",
+    async def operation(session, queue_notice):
+        """Delete a uniform repair."""
+        repair = await db.uniform_repairs.find_one(
+            {
+                "repair_id": repair_id,
+            },
+            session=session,
         )
-    if repair.get("status") == "in_progress":
-        raise HTTPException(
-            status_code=400,
-            detail="Repair is currently in progress",
+        if not repair:
+            raise HTTPException(
+                status_code=404,
+                detail="Repair not found",
+            )
+        if repair.get("status") != "completed":
+            raise HTTPException(
+                status_code=400,
+                detail="Only completed repairs may be deleted",
+            )
+        await db.uniform_repairs.delete_one(
+            {
+                "repair_id": repair_id,
+            },
+            session=session,
         )
-    await db.uniform_repairs.delete_one(
-        {
-            "repair_id": repair_id,
+        return {
+            "message": "Repair deleted successfully",
         }
-    )
-    return {
-        "message": "Repair deleted successfully",
-    }
+
+    return await run_uniform_transaction(operation)
 
 
 # ============================================================
@@ -6436,127 +6847,134 @@ async def purchase_uniform_stock(
     data: UniformPurchase,
     current_user: User = Depends(get_current_user),
 ):
-    """Purchase new stock for a specific uniform component and size."""
-    await require_permission("uniforms", current_user)
-    # --------------------------------------------------------
-    # CATALOG
-    # --------------------------------------------------------
-    catalog = await db.uniform_catalog.find_one(
-        {
-            "catalog_id": data.catalog_id,
-            "active": True,
-        },
-        {
-            "_id": 0,
-        },
-    )
-    if not catalog:
-        raise HTTPException(
-            status_code=404,
-            detail="Uniform catalog not found",
-        )
-    # --------------------------------------------------------
-    # COMPONENT
-    # --------------------------------------------------------
-    component = next(
-        (
-            component
-            for component in catalog.get("components", [])
-            if component.get("component_id") == data.component_id
-        ),
-        None,
-    )
-    if not component:
-        raise HTTPException(
-            status_code=404,
-            detail="Uniform component not found in this catalog",
-        )
-    # --------------------------------------------------------
-    # INVENTORY
-    # --------------------------------------------------------
-    inventory = await db.uniform_inventory.find_one(
-        {
-            "inventory_id": data.inventory_id,
-            "catalog_id": data.catalog_id,
-            "component_id": data.component_id,
-            "size": data.size,
-        }
-    )
-    if not inventory:
-        raise HTTPException(
-            status_code=404,
-            detail=(
-                f"Inventory not found for "
-                f"{component.get('name', 'component')} "
-                f"size {data.size}"
-            ),
-        )
-    # --------------------------------------------------------
-    # VALIDATE QUANTITY
-    # --------------------------------------------------------
-    if data.quantity < 1:
-        raise HTTPException(
-            status_code=400,
-            detail="Purchase quantity must be at least 1",
-        )
-    # --------------------------------------------------------
-    # VALIDATE PRICE
-    # --------------------------------------------------------
-    if data.price_per_item < 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Price per item cannot be negative",
-        )
-    expected_total = round(
-        data.price_per_item * data.quantity,
-        2,
-    )
-    # Do not trust an incorrect total sent by frontend.
-    purchase_total_price = expected_total
-    # --------------------------------------------------------
-    # CREATE PURCHASE RECORD
-    # --------------------------------------------------------
-    purchase = data.model_dump()
-    purchase["total_price"] = purchase_total_price
-    purchase["purchased_by"] = current_user.user_id
-    purchase["created_at"] = datetime.now(timezone.utc)
-    await db.uniform_purchases.insert_one(purchase)
-    # --------------------------------------------------------
-    # UPDATE INVENTORY
-    # --------------------------------------------------------
-    result = await db.uniform_inventory.update_one(
-        {
-            "inventory_id": inventory["inventory_id"],
-        },
-        {
-            "$inc": {
-                "total_quantity": data.quantity,
-                "available_quantity": data.quantity,
-            },
-            "$set": {
-                "updated_at": datetime.now(timezone.utc),
-            },
-        },
-    )
-    if result.modified_count != 1:
-        # Roll back purchase if inventory update failed.
-        await db.uniform_purchases.delete_one(
+    async def operation(session, queue_notice):
+        """Purchase new stock for a specific uniform component and size."""
+        await require_permission("uniforms", current_user)
+        # --------------------------------------------------------
+        # CATALOG
+        # --------------------------------------------------------
+        catalog = await db.uniform_catalog.find_one(
             {
-                "purchase_id": purchase["purchase_id"],
-            }
+                "catalog_id": data.catalog_id,
+                "active": True,
+            },
+            {
+                "_id": 0,
+            },
+            session=session,
         )
-        raise HTTPException(
-            status_code=500,
-            detail="Failed to update inventory after purchase",
+        if not catalog:
+            raise HTTPException(
+                status_code=404,
+                detail="Uniform catalog not found",
+            )
+        # --------------------------------------------------------
+        # COMPONENT
+        # --------------------------------------------------------
+        component = next(
+            (
+                component
+                for component in catalog.get("components", [])
+                if component.get("component_id") == data.component_id
+            ),
+            None,
         )
-    return {
-        "message": "Purchase added successfully",
-        "purchase_id": purchase["purchase_id"],
-        "inventory_id": inventory["inventory_id"],
-        "component_id": data.component_id,
-        "quantity_added": data.quantity,
-        "total_price": purchase_total_price,
-    }
+        if not component:
+            raise HTTPException(
+                status_code=404,
+                detail="Uniform component not found in this catalog",
+            )
+        # --------------------------------------------------------
+        # INVENTORY
+        # --------------------------------------------------------
+        inventory = await db.uniform_inventory.find_one(
+            {
+                "inventory_id": data.inventory_id,
+                "catalog_id": data.catalog_id,
+                "component_id": data.component_id,
+                "size": data.size,
+            },
+            session=session,
+        )
+        if not inventory:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"Inventory not found for "
+                    f"{component.get('name', 'component')} "
+                    f"size {data.size}"
+                ),
+            )
+        # --------------------------------------------------------
+        # VALIDATE QUANTITY
+        # --------------------------------------------------------
+        if data.quantity < 1:
+            raise HTTPException(
+                status_code=400,
+                detail="Purchase quantity must be at least 1",
+            )
+        # --------------------------------------------------------
+        # VALIDATE PRICE
+        # --------------------------------------------------------
+        if data.price_per_item < 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Price per item cannot be negative",
+            )
+        expected_total = round(
+            data.price_per_item * data.quantity,
+            2,
+        )
+        # Do not trust an incorrect total sent by frontend.
+        purchase_total_price = expected_total
+        # --------------------------------------------------------
+        # CREATE PURCHASE RECORD
+        # --------------------------------------------------------
+        purchase = data.model_dump()
+        purchase["total_price"] = purchase_total_price
+        purchase["purchased_by"] = current_user.user_id
+        purchase["created_at"] = datetime.now(timezone.utc)
+        await db.uniform_purchases.insert_one(purchase, session=session)
+        # --------------------------------------------------------
+        # UPDATE INVENTORY
+        # --------------------------------------------------------
+        result = await uniform_stock_write(
+            {
+                "inventory_id": inventory["inventory_id"],
+            },
+            {
+                "$inc": {
+                    "total_quantity": data.quantity,
+                    "available_quantity": data.quantity,
+                },
+                "$set": {
+                    "updated_at": datetime.now(timezone.utc),
+                },
+            },
+            session=session,
+        )
+        if result.modified_count != 1:
+            # Roll back purchase if inventory update failed.
+            await db.uniform_purchases.delete_one(
+                {
+                    "purchase_id": purchase["purchase_id"],
+                },
+                session=session,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to update inventory after purchase",
+            )
+        return {
+            "message": "Purchase added successfully",
+            "purchase_id": purchase["purchase_id"],
+            "inventory_id": inventory["inventory_id"],
+            "component_id": data.component_id,
+            "quantity_added": data.quantity,
+            "total_price": purchase_total_price,
+        }
+
+    return await run_uniform_transaction(operation)
 
 
 # ============================================================
@@ -6748,7 +7166,7 @@ async def get_inventory_items(
     if category is not None:
         query["category"] = normalize_inventory_category(category)
     return (
-        await db.inventory_items.find(query, {"_id": 0}).sort("name", 1).to_list(5000)
+        await db.inventory_items.find(query, {"_id": 0}).sort("name", 1).to_list(None)
     )
 
 
@@ -6759,7 +7177,7 @@ async def get_my_inventory_assignments(current_user: User = Depends(get_current_
             {"user_id": current_user.user_id}, {"_id": 0}
         )
         .sort("assigned_date", -1)
-        .to_list(5000)
+        .to_list(None)
     )
     result = []
     for assignment in assignments:
@@ -6776,7 +7194,7 @@ async def get_assigned_inventory(current_user: User = Depends(get_current_user))
     assignments = (
         await db.inventory_assignments.find({}, {"_id": 0})
         .sort("assigned_date", -1)
-        .to_list(5000)
+        .to_list(None)
     )
     result = []
     for assignment in assignments:
@@ -6829,12 +7247,35 @@ async def create_inventory_item(
     )
     await db.inventory_items.insert_one(item.model_dump())
 
-    await notify_all_users(
-        "New Inventory Item",
-        f"{item.name} has been added to inventory.",
-    )
+    try:
+        await notify_all_users(
+            "New Inventory Item", f"{item.name} has been added to inventory."
+        )
+    except Exception:
+        logger.exception("Inventory creation notification failed after commit")
 
     return item
+
+
+def inventory_stock(item):
+    fields = (
+        "total_quantity",
+        "available_quantity",
+        "assigned_quantity",
+        "repair_quantity",
+        "not_usable_quantity",
+    )
+    values = [item.get(key, 0) for key in fields]
+    if any(type(value) is not int or value < 0 for value in values) or values[0] != sum(
+        values[1:]
+    ):
+        raise HTTPException(409, "Inventory stock is inconsistent; contact admin")
+    return values
+
+
+async def inventory_transaction(operation):
+    async with await client.start_session() as session:
+        return await session.with_transaction(operation)
 
 
 @api_router.put("/inventory/{item_id}")
@@ -6844,58 +7285,51 @@ async def update_inventory_item(
     current_user: User = Depends(get_current_user),
 ):
     await require_permission("inventory", current_user)
-    item = await db.inventory_items.find_one({"item_id": item_id})
-    if not item:
-        raise HTTPException(status_code=404, detail="Inventory item not found")
-    updates = {}
-    if data.name is not None:
-        name = data.name.strip()
-        if not name:
-            raise HTTPException(status_code=400, detail="Item name cannot be empty")
-        updates["name"] = name
-    if data.category is not None:
-        updates["category"] = normalize_inventory_category(data.category)
-    if data.description is not None:
-        updates["description"] = data.description
-    if data.images is not None:
-        updates["images"] = data.images
-    if data.condition is not None:
-        updates["condition"] = data.condition
     if data.active is not None:
-        updates["active"] = data.active
-    if data.total_quantity is not None:
-        reserved = (
-            int(item.get("assigned_quantity", 0) or 0)
-            + int(item.get("repair_quantity", 0) or 0)
-            + int(item.get("not_usable_quantity", 0) or 0)
-        )
-        if data.total_quantity < reserved:
-            raise HTTPException(
-                status_code=400,
-                detail="Total quantity cannot be less than quantity currently assigned, under repair, or not usable",
+        await require_admin(current_user)
+
+    async def mutate(session):
+        item = await db.inventory_items.find_one({"item_id": item_id}, session=session)
+        if not item:
+            raise HTTPException(404, "Inventory item not found")
+        total, available, assigned, repair, unusable = inventory_stock(item)
+        updates = data.model_dump(exclude_none=True)
+        if "name" in updates:
+            updates["name"] = updates["name"].strip()
+            if not updates["name"]:
+                raise HTTPException(400, "Item name cannot be empty")
+        if "category" in updates:
+            updates["category"] = normalize_inventory_category(updates["category"])
+        if updates.get("active") is False:
+            if assigned + repair + unusable or await db.inventory_assignments.find_one(
+                {"item_id": item_id, "status": "assigned"}, session=session
+            ):
+                raise HTTPException(409, "Cannot deactivate reserved stock")
+        if data.total_quantity is not None:
+            reserved = assigned + repair + unusable
+            if data.total_quantity < reserved:
+                raise HTTPException(
+                    400, "Total quantity cannot be less than reserved stock"
+                )
+            updates["available_quantity"] = data.total_quantity - reserved
+        if updates:
+            updates["updated_at"] = datetime.now(timezone.utc)
+            await db.inventory_items.update_one(
+                {"_id": item["_id"]}, {"$set": updates}, session=session
             )
-        updates["total_quantity"] = data.total_quantity
-        updates["available_quantity"] = data.total_quantity - reserved
-    if not updates:
-        return {k: v for k, v in item.items() if k != "_id"}
-    updates["updated_at"] = datetime.now(timezone.utc)
+        return {k: v for k, v in {**item, **updates}.items() if k != "_id"}, bool(
+            updates
+        )
 
-    await db.inventory_items.update_one(
-        {"item_id": item_id},
-        {"$set": updates},
-    )
-
-    updated_item = await db.inventory_items.find_one(
-        {"item_id": item_id},
-        {"_id": 0},
-    )
-
-    await notify_all_users(
-        "Inventory Item Updated",
-        f"{updated_item['name']} has been updated.",
-    )
-
-    return updated_item
+    updated, changed = await inventory_transaction(mutate)
+    if changed:
+        try:
+            await notify_all_users(
+                "Inventory Item Updated", f"{updated['name']} has been updated."
+            )
+        except Exception:
+            logger.exception("Inventory update notification failed after commit")
+    return updated
 
 
 @api_router.delete("/inventory/{item_id}")
@@ -6903,24 +7337,24 @@ async def delete_inventory_item(
     item_id: str, current_user: User = Depends(get_current_user)
 ):
     await require_admin(current_user)
-    item = await db.inventory_items.find_one({"item_id": item_id})
-    if not item:
-        raise HTTPException(status_code=404, detail="Inventory item not found")
-    active_usage = (
-        int(item.get("assigned_quantity", 0) or 0)
-        + int(item.get("repair_quantity", 0) or 0)
-        + int(item.get("not_usable_quantity", 0) or 0)
-    )
-    if active_usage > 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot delete an item while stock is assigned, under repair, or not usable",
+
+    async def mutate(session):
+        item = await db.inventory_items.find_one({"item_id": item_id}, session=session)
+        if not item:
+            raise HTTPException(404, "Inventory item not found")
+        _, _, assigned, repair, unusable = inventory_stock(item)
+        if assigned + repair + unusable or await db.inventory_assignments.find_one(
+            {"item_id": item_id, "status": "assigned"}, session=session
+        ):
+            raise HTTPException(400, "Cannot delete an item while stock is reserved")
+        await db.inventory_items.update_one(
+            {"_id": item["_id"]},
+            {"$set": {"active": False, "updated_at": datetime.now(timezone.utc)}},
+            session=session,
         )
-    await db.inventory_items.update_one(
-        {"item_id": item_id},
-        {"$set": {"active": False, "updated_at": datetime.now(timezone.utc)}},
-    )
-    return {"message": "Inventory item deleted successfully"}
+        return {"message": "Inventory item deleted successfully"}
+
+    return await inventory_transaction(mutate)
 
 
 @api_router.post("/inventory/{item_id}/assign")
@@ -6930,113 +7364,118 @@ async def assign_inventory_item(
     current_user: User = Depends(get_current_user),
 ):
     await require_permission("inventory", current_user)
-    item = await db.inventory_items.find_one({"item_id": item_id})
-    if not item or not item.get("active", True):
-        raise HTTPException(status_code=404, detail="Active inventory item not found")
-    member = await db.users.find_one({"user_id": data.user_id})
-    if not member:
-        raise HTTPException(status_code=404, detail="Member not found")
-    existing = await db.inventory_assignments.find_one(
-        {"item_id": item_id, "user_id": data.user_id, "status": "assigned"}
-    )
-    if existing:
-        raise HTTPException(
-            status_code=400, detail="This item is already assigned to this member"
-        )
-    now = datetime.now(timezone.utc)
+    try:
+        if (
+            datetime.strptime(data.assigned_date, "%Y-%m-%d").date().isoformat()
+            != data.assigned_date
+        ):
+            raise ValueError
+    except ValueError:
+        raise HTTPException(422, "Invalid assignment date")
     assignment = InventoryAssignment(
         item_id=item_id,
         user_id=data.user_id,
         quantity=data.quantity,
-        status="assigned",
         assigned_by=current_user.user_id,
         assigned_date=data.assigned_date,
         remarks=data.remarks,
-        created_at=now,
-        updated_at=now,
     )
-    stock = await db.inventory_items.update_one(
-        {
-            "item_id": item_id,
-            "active": True,
-            "available_quantity": {"$gte": data.quantity},
-        },
-        {
-            "$inc": {
-                "available_quantity": -data.quantity,
-                "assigned_quantity": data.quantity,
-            },
-            "$set": {"updated_at": now},
-        },
-    )
-    if stock.modified_count != 1:
-        raise HTTPException(status_code=400, detail="Not enough stock available")
-    try:
-        await db.inventory_assignments.insert_one(assignment.model_dump())
-    except Exception:
+
+    async def mutate(session):
+        item = await db.inventory_items.find_one(
+            {"item_id": item_id, "active": True}, session=session
+        )
+        if not item:
+            raise HTTPException(404, "Active inventory item not found")
+        _, available, _, _, _ = inventory_stock(item)
+        if not await db.users.find_one({"user_id": data.user_id}, session=session):
+            raise HTTPException(404, "Member not found")
+        if await db.inventory_assignments.find_one(
+            {"item_id": item_id, "user_id": data.user_id, "status": "assigned"},
+            session=session,
+        ):
+            raise HTTPException(400, "This item is already assigned to this member")
+        if available < data.quantity:
+            raise HTTPException(400, "Not enough stock available")
         await db.inventory_items.update_one(
-            {"item_id": item_id},
+            {"_id": item["_id"]},
             {
                 "$inc": {
-                    "available_quantity": data.quantity,
-                    "assigned_quantity": -data.quantity,
+                    "available_quantity": -data.quantity,
+                    "assigned_quantity": data.quantity,
                 },
                 "$set": {"updated_at": datetime.now(timezone.utc)},
             },
+            session=session,
         )
-        raise HTTPException(
-            status_code=500, detail="Failed to create inventory assignment"
+        await db.inventory_assignments.insert_one(
+            assignment.model_dump(), session=session
         )
-    return assignment
+        return assignment
+
+    return await inventory_transaction(mutate)
 
 
 @api_router.put("/inventory/assignment/{assignment_id}/return")
 async def return_inventory_assignment(
     assignment_id: str, current_user: User = Depends(get_current_user)
 ):
-    assignment = await db.inventory_assignments.find_one(
-        {"assignment_id": assignment_id}
-    )
-    if not assignment:
-        raise HTTPException(status_code=404, detail="Inventory assignment not found")
-    has_permission = False
     try:
         await require_permission("inventory", current_user)
-        has_permission = True
+        manager = True
     except HTTPException:
-        pass
-    if not has_permission and assignment.get("user_id") != current_user.user_id:
-        raise HTTPException(
-            status_code=403, detail="You can only return your own assignment"
+        manager = False
+
+    async def mutate(session):
+        assignment = await db.inventory_assignments.find_one(
+            {"assignment_id": assignment_id}, session=session
         )
-    if assignment.get("status") != "assigned":
-        raise HTTPException(
-            status_code=400, detail="Inventory is not currently assigned"
+        if not assignment:
+            raise HTTPException(404, "Inventory assignment not found")
+        if not manager and assignment.get("user_id") != current_user.user_id:
+            raise HTTPException(403, "You can only return your own assignment")
+        if assignment.get("status") != "assigned":
+            raise HTTPException(400, "Inventory is not currently assigned")
+        quantity = assignment.get("quantity")
+        item = await db.inventory_items.find_one(
+            {"item_id": assignment.get("item_id")}, session=session
         )
-    quantity = int(assignment.get("quantity", 0) or 0)
-    now = datetime.now(timezone.utc)
-    changed = await db.inventory_assignments.update_one(
-        {"assignment_id": assignment_id, "status": "assigned"},
-        {"$set": {"status": "returned", "updated_at": now}},
-    )
-    if changed.modified_count != 1:
-        raise HTTPException(
-            status_code=400, detail="Inventory assignment was already returned"
+        if not item or type(quantity) is not int or quantity <= 0:
+            raise HTTPException(409, "Invalid assignment stock; contact admin")
+        _, _, assigned, _, _ = inventory_stock(item)
+        if assigned < quantity:
+            raise HTTPException(409, "Assigned stock is inconsistent; contact admin")
+        now = datetime.now(timezone.utc)
+        await db.inventory_items.update_one(
+            {"_id": item["_id"]},
+            {
+                "$inc": {
+                    "assigned_quantity": -quantity,
+                    "available_quantity": quantity,
+                },
+                "$set": {"updated_at": now},
+            },
+            session=session,
         )
-    stock = await db.inventory_items.update_one(
-        {"item_id": assignment.get("item_id"), "assigned_quantity": {"$gte": quantity}},
-        {
-            "$inc": {"assigned_quantity": -quantity, "available_quantity": quantity},
-            "$set": {"updated_at": now},
-        },
-    )
-    if stock.modified_count != 1:
         await db.inventory_assignments.update_one(
-            {"assignment_id": assignment_id, "status": "returned"},
-            {"$set": {"status": "assigned", "updated_at": datetime.now(timezone.utc)}},
+            {"_id": assignment["_id"]},
+            {
+                "$set": {
+                    "status": "returned",
+                    "updated_at": now,
+                    "return_date": now.astimezone(
+                        timezone(timedelta(hours=5, minutes=30))
+                    )
+                    .date()
+                    .isoformat(),
+                    "returned_by": current_user.user_id,
+                }
+            },
+            session=session,
         )
-        raise HTTPException(status_code=500, detail="Failed to restore inventory stock")
-    return {"message": "Inventory returned successfully"}
+        return {"message": "Inventory returned successfully"}
+
+    return await inventory_transaction(mutate)
 
 
 # ============= UNIFORM DASHBOARD ANALYTICS =============
@@ -7629,6 +8068,7 @@ async def create_admin():
     await db.users.create_index("its_no")
     await db.users.create_index("role")
     await db.password_reset_otps.create_index("expires_at", expireAfterSeconds=0)
+    await db.password_reset_limits.create_index("expires_at", expireAfterSeconds=0)
     await db.notifications.create_index("created_at", expireAfterSeconds=43200)
     await db.user_sessions.create_index("expires_at", expireAfterSeconds=0)
     await db.users.create_index("user_id", unique=True)

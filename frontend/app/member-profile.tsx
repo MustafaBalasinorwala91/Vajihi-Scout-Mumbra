@@ -1,6 +1,11 @@
-import { wp, hp } from '../utils/responsive';
+import { StatusBar } from 'expo-status-bar';
+import { useIsFocused } from '@react-navigation/native';
+import { useTheme, type AppTheme } from '../contexts/ThemeContext';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import api from '../services/api';
+import { wp } from '../utils/responsive';
 import { rf } from '../utils/fonts';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import {
     View,
@@ -14,18 +19,20 @@ import {
 } from 'react-native';
 
 import { LinearGradient } from 'expo-linear-gradient';
-import {
-    Ionicons,
-    MaterialCommunityIcons,
-    FontAwesome,
-} from '@expo/vector-icons';
+import { Ionicons } from '@expo/vector-icons';
+import BadgeCard from '../components/BadgeCard';
+import FavouriteItem from '../components/FavouriteItem';
 
 import { useLocalSearchParams, useRouter } from 'expo-router';
 
-const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
+
 
 export default function MemberProfileScreen() {
     const router = useRouter();
+    const { theme, darkMode } = useTheme();
+    const styles = makeStyles(theme, darkMode);
+    const insets = useSafeAreaInsets();
+    const focused = useIsFocused();
     const { user_id } = useLocalSearchParams();
 
     const [member, setMember] = useState<any>(null);
@@ -35,73 +42,30 @@ export default function MemberProfileScreen() {
     const [loading, setLoading] = useState(true);
     const { user: currentUser } = useAuth();
 
+    const [error, setError] = useState('');
+    const [retry, setRetry] = useState(0);
+    const deleting = useRef(false);
     useEffect(() => {
-        loadMember();
-        loadPositionTags();
-    }, [user_id]);
-    const loadMember = async () => {
-        try {
-            const AsyncStorage =
-                require('@react-native-async-storage/async-storage').default;
-
-            const token =
-                await AsyncStorage.getItem('session_token');
-            if (!token) return;
-
-            const response = await fetch(
-                `${BACKEND_URL}/api/admin/user-profile/${user_id}`,
-                {
-                    headers: {
-                        Authorization: `Bearer ${token}`,
-                    },
-                }
-            );
-
-            const data = await response.json();
-            console.log(
-                'MEMBER PROFILE DATA:',
-                JSON.stringify(data, null, 2)
-            );
-
-            setMember(data.user);
-            setAttendance(data.attendance);
-            setCanViewPrivate(data.can_view_private);
-        } catch (error) {
-            Alert.alert(
-                'Error',
-                'Failed to load member profile'
-            );
-        } finally {
-            setLoading(false);
-        }
-    };
-    const loadPositionTags = async () => {
-        try {
-            const AsyncStorage =
-                require('@react-native-async-storage/async-storage').default;
-
-            const token =
-                await AsyncStorage.getItem('session_token');
-
-            if (!token) return;
-
-            const response = await fetch(
-                `${BACKEND_URL}/api/tags`,
-                {
-                    headers: {
-                        Authorization: `Bearer ${token}`,
-                    },
-                }
-            );
-
-            if (!response.ok) return;
-
-            const data = await response.json();
-            setPositionTags(data);
-        } catch (error) {
-            console.log('POSITION TAGS ERROR:', error);
-        }
-    };
+        if (!focused) return;
+        const controller = new AbortController();
+        setLoading(true); setMember(null); setAttendance(null); setCanViewPrivate(false); setError('');
+        const load = async () => {
+            try {
+                if (!currentUser?.user_id || typeof user_id !== 'string' || !user_id) throw new Error('Invalid member');
+                const [profile, tags] = await Promise.all([
+                    api.get(`/admin/user-profile/${encodeURIComponent(user_id)}`, { signal: controller.signal }),
+                    api.get('/tags', { signal: controller.signal }),
+                ]);
+                if (controller.signal.aborted) return;
+                if (profile.data?.user?.user_id !== user_id) throw new Error('Invalid profile');
+                setMember(profile.data.user); setAttendance(profile.data.attendance);
+                setCanViewPrivate(currentUser.role === 'admin' && profile.data.can_view_private === true);
+                setPositionTags(Array.isArray(tags.data) ? tags.data : []);
+            } catch { if (!controller.signal.aborted) setError('Unable to load member profile.'); }
+            finally { if (!controller.signal.aborted) setLoading(false); }
+        };
+        void load(); return () => controller.abort();
+    }, [focused, user_id, currentUser?.user_id, currentUser?.role, retry]);
     const getPosition = (tag?: string) => {
         if (!tag) return null;
 
@@ -110,62 +74,18 @@ export default function MemberProfileScreen() {
         );
     };
     const handleDeleteMember = async () => {
-        if (!member?.user_id) {
-            Alert.alert(
-                'Error',
-                'Member not found'
-            );
-            return;
-        }
-        Alert.alert(
-            'Delete Member',
-            'This will permanently remove this member and all related data.',
-            [
-                {
-                    text: 'Cancel',
-                    style: 'cancel',
-                },
-                {
-                    text: 'Delete',
-                    style: 'destructive',
-                    onPress: async () => {
-                        try {
-                            const AsyncStorage =
-                                require('@react-native-async-storage/async-storage').default;
-
-                            const token =
-                                await AsyncStorage.getItem('session_token');
-
-                            const response = await fetch(
-                                `${BACKEND_URL}/api/admin/delete-user/${member.user_id}`,
-                                {
-                                    method: 'DELETE',
-                                    headers: {
-                                        Authorization: `Bearer ${token}`,
-                                    },
-                                }
-                            );
-
-                            if (!response.ok) {
-                                throw new Error();
-                            }
-
-                            Alert.alert(
-                                'Success',
-                                'Member deleted successfully'
-                            );
-
-                            router.replace('/manage-members');
-                        } catch {
-                            Alert.alert(
-                                'Error',
-                                'Failed to delete member'
-                            );
-                        }
-                    },
-                },
-            ]
-        );
+        if (currentUser?.role !== 'admin' || !member?.user_id || member.role === 'admin' || member.user_id === currentUser.user_id || deleting.current) return;
+        Alert.alert('Delete Member', 'This permanently removes the account, attendance and member uniform records. Historical fees are retained.', [
+            { text: 'Cancel', style: 'cancel' }, {
+                text: 'Delete', style: 'destructive', onPress: async () => {
+                    if (deleting.current) return;
+                    deleting.current = true;
+                    try { await api.delete(`/admin/delete-user/${encodeURIComponent(member.user_id)}`); Alert.alert('Success', 'Member deleted successfully'); if (router.canGoBack()) router.back(); else router.replace('/manage-members'); }
+                    catch { Alert.alert('Error', 'Deletion could not be confirmed. Refresh before retrying.'); setRetry(v => v + 1); }
+                    finally { deleting.current = false; }
+                }
+            }
+        ]);
     };
 
     const profileImage = member?.picture || null;
@@ -226,45 +146,12 @@ export default function MemberProfileScreen() {
 
         {
             id: '4',
-            title: member?.tag || 'Scout',
+            title: getPosition(member?.tag)?.name || (member?.tag ? String(member.tag).replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) : 'Scout'),
             icon: 'card',
             type: 'ionicons',
             color: '#FFA726',
         },
     ];
-    const renderIcon = (
-        type: string,
-        icon: string,
-        color: string
-    ) => {
-        if (type === 'ionicons') {
-            return (
-                <Ionicons
-                    name={icon as any}
-                    size={28}
-                    color={color}
-                />
-            );
-        }
-
-        if (type === 'material') {
-            return (
-                <MaterialCommunityIcons
-                    name={icon as any}
-                    size={28}
-                    color={color}
-                />
-            );
-        }
-
-        return (
-            <FontAwesome
-                name={icon as any}
-                size={28}
-                color={color}
-            />
-        );
-    };
 
     const InfoField = ({
         icon,
@@ -294,7 +181,8 @@ export default function MemberProfileScreen() {
 
     if (loading) {
         return (
-            <View style={styles.loaderContainer}>
+            <View style={[styles.loaderContainer, { backgroundColor: theme.background }]}>
+                {focused && <StatusBar style={darkMode ? "light" : "dark"} />}
                 <ActivityIndicator
                     size="large"
                     color="#5B4FCE"
@@ -303,481 +191,458 @@ export default function MemberProfileScreen() {
         );
     }
 
+    if (!member || error) return <View style={[styles.loaderContainer, { backgroundColor: theme.background }]}>
+        {focused && <StatusBar style={darkMode ? "light" : "dark"} />}<Text style={{ color: theme.title }}>{error || "Member unavailable"}</Text><TouchableOpacity onPress={() => setRetry(v => v + 1)}><Text style={{ color: theme.accent, padding: 16 }}>Retry</Text></TouchableOpacity><TouchableOpacity onPress={() => router.back()}><Text style={{ color: theme.accent }}>Back</Text></TouchableOpacity></View>;
     return (
-        <ScrollView
-            style={styles.container}
-            showsVerticalScrollIndicator={false}
-            contentContainerStyle={{
-                paddingBottom: 140,
-            }}
-        >
-            <LinearGradient
-                colors={['#2B145A', '#5B3DF5']}
-                style={styles.header}
+        <View style={{ flex: 1, backgroundColor: theme.background }}>
+            {focused && <StatusBar style="light" />}
+            <View style={{ height: insets.top, backgroundColor: '#2B145A' }} />
+            <ScrollView
+                style={[styles.container, { marginBottom: insets.bottom }]}
+                showsVerticalScrollIndicator={false}
+                contentContainerStyle={{
+                    paddingBottom: Math.max(24, insets.bottom + 16),
+                }}
             >
-                <TouchableOpacity
-                    style={styles.backButton}
-                    onPress={() => router.back()}
+                <LinearGradient
+                    colors={['#2B145A', '#5B3DF5']}
+                    style={[styles.header, { paddingTop: 16 }]}
                 >
-                    <Ionicons
-                        name="arrow-back"
-                        size={28}
-                        color="#fff"
-                    />
-                </TouchableOpacity>
-
-                <View style={styles.profileSection}>
-                    {profileImage ? (
-                        <Image
-                            source={{ uri: profileImage }}
-                            style={styles.profileImage}
-                        />
-                    ) : (
-                        <View style={styles.placeholderImage}>
-                            <Ionicons
-                                name="person"
-                                size={70}
-                                color="#bbb"
-                            />
-                        </View>
-                    )}
-
-                    <Text style={styles.userName}
-                        numberOfLines={2}>
-                        {member?.name || 'Member'}
-                    </Text>
-
-                    {getPosition(member?.tag) && (
-                        <View
-                            style={[
-                                styles.memberBadge,
-                                {
-                                    backgroundColor:
-                                        getPosition(member?.tag)?.color || '#999',
-                                },
-                            ]}
-                        >
-                            <Text style={styles.memberBadgeText}>
-                                {getPosition(member?.tag)?.name}
-                            </Text>
-                        </View>
-                    )}
-
-                    <View style={styles.positionBadge}>
-                        <Text style={styles.positionBadgeText}>
-                            {member?.role?.toUpperCase() || 'MEMBER'}
-                        </Text>
-                    </View>
-                    <Text style={styles.bioText}>
-                        {member?.instrument || 'No Instrument Assigned'}
-                    </Text>
-                </View>
-
-                <ScrollView
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    contentContainerStyle={styles.statsContainer}
-                >
-                    <View style={styles.statCard}>
+                    <TouchableOpacity
+                        style={styles.backButton}
+                        onPress={() => router.back()}
+                    >
                         <Ionicons
-                            name="shield-checkmark-outline"
-                            size={24}
+                            name="arrow-back"
+                            size={28}
                             color="#fff"
                         />
+                    </TouchableOpacity>
 
-                        <Text style={styles.statLabel}>
-                            Role
-                        </Text>
-
-                        <Text style={styles.statValue}>
-                            {member?.role || 'Member'}
-                        </Text>
-                    </View>
-
-                    <View style={styles.statCard}>
-                        <Ionicons
-                            name="calendar-outline"
-                            size={24}
-                            color="#fff"
-                        />
-
-                        <Text style={styles.statLabel}>
-                            Member Since
-                        </Text>
-
-                        <Text style={styles.statValue}>
-                            {member?.joining_year || '--'}
-                        </Text>
-                    </View>
-
-                    <View style={styles.statCard}>
-                        <Ionicons
-                            name="musical-notes-outline"
-                            size={24}
-                            color="#fff"
-                        />
-
-                        <Text style={styles.statLabel}>
-                            Instrument
-                        </Text>
-
-                        <Text style={styles.statValue}>
-                            {member?.instrument || 'Not Set'}
-                        </Text>
-                    </View>
-
-                    <View style={styles.statCard}>
-                        <Ionicons
-                            name="happy-outline"
-                            size={24}
-                            color="#fff"
-                        />
-
-                        <Text style={styles.statLabel}>
-                            Age
-                        </Text>
-
-                        <Text style={styles.statValue}>
-                            {member?.age || '--'}
-                        </Text>
-                    </View>
-                </ScrollView>
-            </LinearGradient>
-
-            {/* PERSONAL INFO */}
-            <View style={styles.mainContent}>
-                <View style={styles.card}>
-                    <Text style={styles.sectionTitle}>
-                        Personal Information
-                    </Text>
-
-                    {canViewPrivate && (
-                        <>
-                            <InfoField
-                                icon="card-outline"
-                                label="ITS Number"
-                                value={member?.its_no}
+                    <View style={styles.profileSection}>
+                        {profileImage ? (
+                            <Image
+                                source={{ uri: profileImage }}
+                                style={styles.profileImage}
                             />
+                        ) : (
+                            <View style={styles.placeholderImage}>
+                                <Ionicons
+                                    name="person"
+                                    size={70}
+                                    color="#bbb"
+                                />
+                            </View>
+                        )}
 
-                            <InfoField
-                                icon="mail-outline"
-                                label="Email"
-                                value={member?.email_id}
-                            />
-
-                            <InfoField
-                                icon="call-outline"
-                                label="Phone"
-                                value={member?.phone}
-                            />
-
-                            <InfoField
-                                icon="people-outline"
-                                label="Parent Contact"
-                                value={member?.parent_contact}
-                            />
-                        </>
-                    )}
-
-                    <InfoField
-                        icon="person-outline"
-                        label="Name"
-                        value={member?.name}
-                    />
-
-                    <InfoField
-                        icon="calendar-outline"
-                        label="Age"
-                        value={member?.age}
-                    />
-
-                    <InfoField
-                        icon="gift-outline"
-                        label="Birth Date"
-                        value={member?.birth_date}
-                    />
-
-                    <InfoField
-                        icon="musical-notes-outline"
-                        label="Instrument"
-                        value={member?.instrument}
-                    />
-
-                    <InfoField
-                        icon="time-outline"
-                        label="Joining Year"
-                        value={member?.joining_year}
-                    />
-
-                    <InfoField
-                        icon="ribbon-outline"
-                        label="Badge"
-                        value={member?.badge || 'No badge'}
-                    />
-                </View>
-
-                {/* ATTENDANCE */}
-
-                <View style={styles.card}>
-                    <View style={styles.sectionHeader}>
-                        <Text style={styles.sectionTitle}>
-                            Attendance
+                        <Text style={styles.userName}
+                            numberOfLines={2}>
+                            {member?.name || 'Member'}
                         </Text>
 
-                        <Text style={styles.monthText}>
-                            This Month
+                        {getPosition(member?.tag) && (
+                            <View
+                                style={[
+                                    styles.memberBadge,
+                                    {
+                                        backgroundColor:
+                                            getPosition(member?.tag)?.color || '#999',
+                                    },
+                                ]}
+                            >
+                                <Text style={styles.memberBadgeText}>
+                                    {getPosition(member?.tag)?.name}
+                                </Text>
+                            </View>
+                        )}
+
+                        <View style={styles.positionBadge}>
+                            <Text style={styles.positionBadgeText}>
+                                {member?.role?.toUpperCase() || 'MEMBER'}
+                            </Text>
+                        </View>
+                        <Text style={styles.bioText}>
+                            {member?.instrument || 'No Instrument Assigned'}
                         </Text>
                     </View>
-
-                    <View style={styles.attendanceRow}>
-                        <View style={styles.attendanceCirclePurple}>
-                            <Text style={styles.attendancePercent}>
-                                {attendance?.duties?.percentage || 0}%
-                            </Text>
-                        </View>
-
-                        <View>
-                            <Text style={styles.attendanceTitle}>
-                                Duties
-                            </Text>
-
-                            <Text style={styles.attendanceSub}>
-                                {attendance?.duties?.present || 0} Present / {attendance?.duties?.total || 0} Total
-                            </Text>
-                        </View>
-                    </View>
-
-                    <View style={styles.attendanceRow}>
-                        <View style={styles.attendanceCircleGreen}>
-                            <Text style={styles.attendancePercent}>
-                                {attendance?.practice?.percentage || 0}%
-                            </Text>
-                        </View>
-
-                        <View>
-                            <Text style={styles.attendanceTitle}>
-                                Practices
-                            </Text>
-
-                            <Text style={styles.attendanceSub}>
-                                {attendance?.practice?.present || 0} Present / {attendance?.practice?.total || 0} Total
-                            </Text>
-                        </View>
-                    </View>
-
-                    <View style={styles.attendanceRow}>
-                        <View style={styles.attendanceCircleOrange}>
-                            <Text style={styles.attendancePercent}>
-                                {attendance?.khidmat?.percentage || 0}%
-                            </Text>
-                        </View>
-
-                        <View>
-                            <Text style={styles.attendanceTitle}>
-                                Khidmat
-                            </Text>
-
-                            <Text style={styles.attendanceSub}>
-                                {attendance?.khidmat?.present || 0} Present / {attendance?.khidmat?.total || 0} Total
-                            </Text>
-                        </View>
-                    </View>
-                </View>
-
-                {/* PERMISSIONS */}
-
-                <View style={styles.card}>
-                    <Text style={styles.sectionTitle}>
-                        Organization Roles
-                    </Text>
 
                     <ScrollView
                         horizontal
                         showsHorizontalScrollIndicator={false}
+                        contentContainerStyle={styles.statsContainer}
                     >
-
-                        {member?.permissions?.attendance && (
-                            <View style={styles.badgeCard}>
-                                <View style={styles.badgeIcon}>
-                                    <Ionicons
-                                        name="calendar"
-                                        size={28}
-                                        color="#31C7B7"
-                                    />
-                                </View>
-
-                                <Text style={styles.badgeText}>
-                                    Attendance Team
-                                </Text>
-                            </View>
-                        )}
-
-                        {member?.permissions?.members && (
-                            <View style={styles.badgeCard}>
-                                <View style={styles.badgeIcon}>
-                                    <Ionicons
-                                        name="people"
-                                        size={28}
-                                        color="#6C4DFF"
-                                    />
-                                </View>
-
-                                <Text style={styles.badgeText}>
-                                    Member Manager
-                                </Text>
-                            </View>
-                        )}
-
-                        {member?.permissions?.fees && (
-                            <View style={styles.badgeCard}>
-                                <View style={styles.badgeIcon}>
-                                    <Ionicons
-                                        name="cash"
-                                        size={28}
-                                        color="#31C978"
-                                    />
-                                </View>
-
-                                <Text style={styles.badgeText}>
-                                    Fees Team
-                                </Text>
-                            </View>
-                        )}
-
-                        {member?.permissions?.inventory && (
-                            <View style={styles.badgeCard}>
-                                <View style={styles.badgeIcon}>
-                                    <Ionicons
-                                        name="cube"
-                                        size={28}
-                                        color="#FF8A34"
-                                    />
-                                </View>
-
-                                <Text style={styles.badgeText}>
-                                    Inventory Team
-                                </Text>
-                            </View>
-                        )}
-
-                        {member?.permissions?.uniforms && (
-                            <View style={styles.badgeCard}>
-                                <View style={styles.badgeIcon}>
-                                    <Ionicons
-                                        name="shirt"
-                                        size={28}
-                                        color="#FF5DA2"
-                                    />
-                                </View>
-
-                                <Text style={styles.badgeText}>
-                                    Uniform Team
-                                </Text>
-                            </View>
-                        )}
-
-                        {!member?.permissions?.attendance &&
-                            !member?.permissions?.members &&
-                            !member?.permissions?.fees &&
-                            !member?.permissions?.inventory &&
-                            !member?.permissions?.uniforms && (
-                                <Text
-                                    style={{
-                                        color: '#777',
-                                        fontSize: 16,
-                                        paddingVertical: 10,
-                                    }}
-                                >
-                                    No organization roles assigned
-                                </Text>
-                            )}
-                    </ScrollView>
-                </View>
-                {/* BADGES */}
-
-                <View style={styles.card}>
-                    <Text style={styles.sectionTitle}>
-                        Badges
-                    </Text>
-
-                    <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                        {badges.map((badge) => (
-                            <View
-                                key={badge.id}
-                                style={styles.badgeCard}
-                            >
-                                <View style={styles.badgeIcon}>
-                                    {renderIcon(
-                                        badge.type,
-                                        badge.icon,
-                                        badge.color
-                                    )}
-                                </View>
-
-                                <Text style={styles.badgeText}>
-                                    {badge.title}
-                                </Text>
-                            </View>
-                        ))}
-                    </ScrollView>
-                </View>
-
-                {/* FAVORITES */}
-
-                <View style={styles.card}>
-                    <Text style={styles.sectionTitle}>
-                        Favorites
-                    </Text>
-
-                    <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                        {favourites.map((item) => (
-                            <View
-                                key={item.id}
-                                style={styles.favoriteItem}
-                            >
-                                <View style={styles.favoriteCircle}>
-                                    {renderIcon(
-                                        item.type,
-                                        item.icon,
-                                        item.color
-                                    )}
-                                </View>
-
-                                <Text style={styles.favoriteText}>
-                                    {item.title}
-                                </Text>
-                            </View>
-                        ))}
-
-                    </ScrollView>
-                </View>
-                {currentUser?.role === 'admin' &&
-                    member?.role !== 'admin' &&
-                    member?.user_id !== currentUser?.user_id && (
-                        <TouchableOpacity
-                            style={styles.deleteButton}
-                            onPress={handleDeleteMember}
-                        >
+                        <View style={styles.statCard}>
                             <Ionicons
-                                name="warning-outline"
-                                size={22}
+                                name="shield-checkmark-outline"
+                                size={24}
                                 color="#fff"
                             />
 
-                            <Text style={styles.deleteButtonText}>
-                                Delete Member
+                            <Text style={styles.statLabel}>
+                                Role
                             </Text>
-                        </TouchableOpacity>
-                    )}
-            </View>
-        </ScrollView >
+
+                            <Text style={styles.statValue}>
+                                {member?.role || 'Member'}
+                            </Text>
+                        </View>
+
+                        <View style={styles.statCard}>
+                            <Ionicons
+                                name="calendar-outline"
+                                size={24}
+                                color="#fff"
+                            />
+
+                            <Text style={styles.statLabel}>
+                                Member Since
+                            </Text>
+
+                            <Text style={styles.statValue}>
+                                {member?.joining_year || '--'}
+                            </Text>
+                        </View>
+
+                        <View style={styles.statCard}>
+                            <Ionicons
+                                name="musical-notes-outline"
+                                size={24}
+                                color="#fff"
+                            />
+
+                            <Text style={styles.statLabel}>
+                                Instrument
+                            </Text>
+
+                            <Text style={styles.statValue}>
+                                {member?.instrument || 'Not Set'}
+                            </Text>
+                        </View>
+
+                        <View style={styles.statCard}>
+                            <Ionicons
+                                name="happy-outline"
+                                size={24}
+                                color="#fff"
+                            />
+
+                            <Text style={styles.statLabel}>
+                                Age
+                            </Text>
+
+                            <Text style={styles.statValue}>
+                                {member?.age || '--'}
+                            </Text>
+                        </View>
+                    </ScrollView>
+                </LinearGradient>
+
+                {/* PERSONAL INFO */}
+                <View style={styles.mainContent}>
+                    <View style={styles.card}>
+                        <Text style={styles.sectionTitle}>
+                            Personal Information
+                        </Text>
+
+                        {canViewPrivate && (
+                            <>
+                                <InfoField
+                                    icon="card-outline"
+                                    label="ITS Number"
+                                    value={member?.its_no}
+                                />
+
+                                <InfoField
+                                    icon="mail-outline"
+                                    label="Email"
+                                    value={member?.email_id}
+                                />
+
+                                <InfoField
+                                    icon="call-outline"
+                                    label="Phone"
+                                    value={member?.phone}
+                                />
+
+                                <InfoField
+                                    icon="people-outline"
+                                    label="Parent Contact"
+                                    value={member?.parent_contact}
+                                />
+                            </>
+                        )}
+
+                        <InfoField
+                            icon="person-outline"
+                            label="Name"
+                            value={member?.name}
+                        />
+
+                        <InfoField
+                            icon="calendar-outline"
+                            label="Age"
+                            value={member?.age}
+                        />
+
+                        <InfoField
+                            icon="gift-outline"
+                            label="Birth Date"
+                            value={member?.birth_date}
+                        />
+
+                        <InfoField
+                            icon="musical-notes-outline"
+                            label="Instrument"
+                            value={member?.instrument}
+                        />
+
+                        <InfoField
+                            icon="time-outline"
+                            label="Joining Year"
+                            value={member?.joining_year}
+                        />
+
+                        <InfoField
+                            icon="ribbon-outline"
+                            label="Badge"
+                            value={member?.badge || 'No badge'}
+                        />
+                    </View>
+
+                    {/* ATTENDANCE */}
+
+                    <View style={styles.card}>
+                        <View style={styles.sectionHeader}>
+                            <Text style={styles.sectionTitle}>
+                                Attendance
+                            </Text>
+
+                            <Text style={styles.monthText}>
+                                All-time records
+                            </Text>
+                        </View>
+
+                        <View style={styles.attendanceRow}>
+                            <View style={styles.attendanceCircleGreen}>
+                                <Text style={styles.attendancePercent} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.65}>
+                                    {typeof attendance?.practice?.percentage === "number" ? `${attendance.practice.percentage}%` : "—"}
+                                </Text>
+                            </View>
+
+                            <View>
+                                <Text style={styles.attendanceTitle}>
+                                    Practices
+                                </Text>
+
+                                <Text style={styles.attendanceSub}>
+                                    {attendance?.practice?.present ?? '—'} Present / {attendance?.practice?.total ?? '—'} Total
+                                </Text>
+                            </View>
+                        </View>
+
+                        <View style={styles.attendanceRow}>
+                            <View style={styles.attendanceCircleOrange}>
+                                <Text style={styles.attendancePercent} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.65}>
+                                    {typeof attendance?.khidmat?.percentage === "number" ? `${attendance.khidmat.percentage}%` : "—"}
+                                </Text>
+                            </View>
+
+                            <View>
+                                <Text style={styles.attendanceTitle}>
+                                    Khidmat
+                                </Text>
+
+                                <Text style={styles.attendanceSub}>
+                                    {attendance?.khidmat?.present ?? '—'} Present / {attendance?.khidmat?.total ?? '—'} Total
+                                </Text>
+                            </View>
+                        </View>
+                        <View style={styles.attendanceRow}>
+                            <View style={styles.attendanceCirclePurple}>
+                                <Text style={styles.attendancePercent} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.65}>
+                                    {typeof attendance?.duties?.percentage === "number" ? `${attendance.duties.percentage}%` : "—"}
+                                </Text>
+                            </View>
+
+                            <View>
+                                <Text style={styles.attendanceTitle}>
+                                    Duties
+                                </Text>
+
+                                <Text style={styles.attendanceSub}>
+                                    {attendance?.duties?.present ?? '—'} Present / {attendance?.duties?.total ?? '—'} Total
+                                </Text>
+                            </View>
+                        </View>
+
+                    </View>
+
+                    {/* PERMISSIONS */}
+
+                    <View style={styles.card}>
+                        <Text style={styles.sectionTitle}>
+                            Organization Roles
+                        </Text>
+
+                        <ScrollView
+                            horizontal
+                            contentContainerStyle={{ paddingVertical: 4, paddingHorizontal: 2 }}
+                            showsHorizontalScrollIndicator={false}
+                        >
+
+                            {member?.permissions?.attendance && (
+                                <View style={styles.badgeCard}>
+                                    <View style={styles.badgeIcon}>
+                                        <Ionicons
+                                            name="calendar"
+                                            size={28}
+                                            color="#31C7B7"
+                                        />
+                                    </View>
+
+                                    <Text style={styles.badgeText}>
+                                        Attendance Team
+                                    </Text>
+                                </View>
+                            )}
+
+                            {member?.permissions?.members && (
+                                <View style={styles.badgeCard}>
+                                    <View style={styles.badgeIcon}>
+                                        <Ionicons
+                                            name="people"
+                                            size={28}
+                                            color="#6C4DFF"
+                                        />
+                                    </View>
+
+                                    <Text style={styles.badgeText}>
+                                        Member Manager
+                                    </Text>
+                                </View>
+                            )}
+
+                            {member?.permissions?.fees && (
+                                <View style={styles.badgeCard}>
+                                    <View style={styles.badgeIcon}>
+                                        <Ionicons
+                                            name="cash"
+                                            size={28}
+                                            color="#31C978"
+                                        />
+                                    </View>
+
+                                    <Text style={styles.badgeText}>
+                                        Fees Team
+                                    </Text>
+                                </View>
+                            )}
+
+                            {member?.permissions?.inventory && (
+                                <View style={styles.badgeCard}>
+                                    <View style={styles.badgeIcon}>
+                                        <Ionicons
+                                            name="cube"
+                                            size={28}
+                                            color="#FF8A34"
+                                        />
+                                    </View>
+
+                                    <Text style={styles.badgeText}>
+                                        Inventory Team
+                                    </Text>
+                                </View>
+                            )}
+
+                            {member?.permissions?.uniforms && (
+                                <View style={styles.badgeCard}>
+                                    <View style={styles.badgeIcon}>
+                                        <Ionicons
+                                            name="shirt"
+                                            size={28}
+                                            color="#FF5DA2"
+                                        />
+                                    </View>
+
+                                    <Text style={styles.badgeText}>
+                                        Uniform Team
+                                    </Text>
+                                </View>
+                            )}
+
+                            {!member?.permissions?.attendance &&
+                                !member?.permissions?.members &&
+                                !member?.permissions?.fees &&
+                                !member?.permissions?.inventory &&
+                                !member?.permissions?.uniforms && (
+                                    <Text
+                                        style={{
+                                            color: theme.subtitle,
+                                            fontSize: 16,
+                                            paddingVertical: 10,
+                                        }}
+                                    >
+                                        {canViewPrivate ? "No organization roles assigned" : "Organization roles are private"}
+                                    </Text>
+                                )}
+                        </ScrollView>
+                    </View>
+                    {/* BADGES */}
+
+                    <View style={styles.card}>
+                        <Text style={styles.sectionTitle}>
+                            Badges
+                        </Text>
+
+                        <ScrollView horizontal contentContainerStyle={{ paddingVertical: 4, paddingHorizontal: 2 }} showsHorizontalScrollIndicator={false}>
+                            {badges.map((badge) => (
+                                <BadgeCard key={badge.id} title={String(badge.title)} icon={badge.icon} type={badge.type} color={badge.color} />
+                            ))}
+                        </ScrollView>
+                    </View>
+
+                    {/* FAVORITES */}
+
+                    <View style={styles.card}>
+                        <Text style={styles.sectionTitle}>
+                            Favorites
+                        </Text>
+
+                        <ScrollView horizontal contentContainerStyle={{ paddingVertical: 4, paddingHorizontal: 2 }} showsHorizontalScrollIndicator={false}>
+                            {favourites.map((item) => (
+                                <FavouriteItem key={item.id} title={String(item.title)} icon={item.icon} type={item.type} color={item.color} />
+                            ))}
+
+                        </ScrollView>
+                    </View>
+                    {currentUser?.role === 'admin' &&
+                        member?.role !== 'admin' &&
+                        member?.user_id !== currentUser?.user_id && (
+                            <TouchableOpacity
+                                style={styles.deleteButton}
+                                onPress={handleDeleteMember}
+                            >
+                                <Ionicons
+                                    name="warning-outline"
+                                    size={22}
+                                    color="#fff"
+                                />
+
+                                <Text style={styles.deleteButtonText}>
+                                    Delete Member
+                                </Text>
+                            </TouchableOpacity>
+                        )}
+                </View>
+            </ScrollView >
+        </View>
     );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (theme: AppTheme, darkMode: boolean) => StyleSheet.create({
     container: {
         flex: 1,
-        backgroundColor: '#f4f4f4',
+        backgroundColor: theme.background,
     },
 
     loaderContainer: {
@@ -820,7 +685,7 @@ const styles = StyleSheet.create({
         width: 130,
         height: 130,
         borderRadius: 65,
-        backgroundColor: '#fff',
+        backgroundColor: theme.card,
         justifyContent: 'center',
         alignItems: 'center',
     },
@@ -907,28 +772,28 @@ const styles = StyleSheet.create({
     },
 
     card: {
-        backgroundColor: '#fff',
+        backgroundColor: theme.card,
         borderRadius: 28,
         padding: 18,
         marginBottom: 18,
 
         borderWidth: 1,
-        borderColor: '#F3F0FF',
+        borderColor: theme.border,
 
         shadowColor: '#000',
         shadowOffset: {
             width: 0,
             height: 4,
         },
-        shadowOpacity: 0.08,
+        shadowOpacity: darkMode ? 0 : 0.08,
         shadowRadius: 10,
-        elevation: 4,
+        elevation: darkMode ? 0 : 4,
     },
 
     sectionTitle: {
         fontSize: rf(20),
         fontWeight: '700',
-        color: '#1a1a2e',
+        color: theme.title,
         marginBottom: 20,
     },
 
@@ -941,20 +806,20 @@ const styles = StyleSheet.create({
         width: 42,
         height: 42,
         borderRadius: 14,
-        backgroundColor: '#f1edff',
+        backgroundColor: theme.iconBackground,
         justifyContent: 'center',
         alignItems: 'center',
         marginRight: 14,
     },
 
     infoLabel: {
-        color: '#888',
+        color: theme.subtitle,
         fontSize: 14,
         marginBottom: 5,
     },
 
     infoValue: {
-        color: '#1a1a2e',
+        color: theme.title,
         fontSize: 18,
         fontWeight: '600',
     },
@@ -967,7 +832,7 @@ const styles = StyleSheet.create({
     },
 
     monthText: {
-        color: '#5B4FCE',
+        color: theme.subtitle,
         fontWeight: '700',
     },
 
@@ -1012,18 +877,20 @@ const styles = StyleSheet.create({
 
     attendancePercent: {
         fontWeight: '700',
-        fontSize: 18,
-        color: '#1a1a2e',
+        fontSize: 15,
+        width: '100%',
+        textAlign: 'center',
+        color: theme.title,
     },
 
     attendanceTitle: {
         fontSize: 18,
         fontWeight: '700',
-        color: '#1a1a2e',
+        color: theme.title,
     },
 
     attendanceSub: {
-        color: '#777',
+        color: theme.subtitle,
         marginTop: 5,
         flexShrink: 1,
     },
@@ -1038,30 +905,31 @@ const styles = StyleSheet.create({
     permissionText: {
         fontSize: 17,
         fontWeight: '600',
-        color: '#1a1a2e',
+        color: theme.title,
     },
 
     badgeCard: {
-        width: wp(28),
+        width: 100,
         alignItems: 'center',
-        marginRight: 16,
+        marginRight: 8,
     },
 
     badgeIcon: {
-        width: wp(18),
-        height: wp(18),
-        borderRadius: wp(5),
-        backgroundColor: '#f7f3ff',
+        width: 60,
+        height: 60,
+        borderRadius: 18,
+        backgroundColor: theme.surface,
         justifyContent: 'center',
         alignItems: 'center',
         marginBottom: 12,
     },
 
     badgeText: {
+        width: '100%',
         textAlign: 'center',
         fontWeight: '600',
-        color: '#1a1a2e',
-        fontSize: 14,
+        color: theme.title,
+        fontSize: rf(11),
     },
 
     favoriteItem: {
@@ -1073,7 +941,7 @@ const styles = StyleSheet.create({
         width: 74,
         height: 74,
         borderRadius: 37,
-        backgroundColor: '#f1edff',
+        backgroundColor: theme.iconBackground,
         justifyContent: 'center',
         alignItems: 'center',
         marginBottom: 10,
@@ -1081,7 +949,7 @@ const styles = StyleSheet.create({
 
     favoriteText: {
         fontSize: 14,
-        color: '#1a1a2e',
+        color: theme.title,
         fontWeight: '600',
     },
     deleteButton: {
@@ -1100,9 +968,9 @@ const styles = StyleSheet.create({
         alignItems: 'center',
 
         shadowColor: '#E53935',
-        shadowOpacity: 0.25,
+        shadowOpacity: darkMode ? 0 : 0.25,
         shadowRadius: 10,
-        elevation: 6,
+        elevation: darkMode ? 0 : 6,
     },
 
     deleteButtonText: {

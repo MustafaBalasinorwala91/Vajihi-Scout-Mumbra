@@ -1,4 +1,3 @@
-
 import React, {
   useState,
   useCallback,
@@ -29,6 +28,10 @@ import api from '../../services/api';
 import { LinearGradient } from 'expo-linear-gradient';
 
 import { useAuth } from '../../contexts/AuthContext';
+import { useTheme, type AppTheme } from '../../contexts/ThemeContext';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
+import { useIsFocused } from '@react-navigation/native';
 
 import {
   feeService,
@@ -137,6 +140,11 @@ const validPaymentDate = (value: string) => {
 export default function ManageFeesScreen() {
 
   const { user } = useAuth();
+  const { theme, darkMode } = useTheme();
+  const insets = useSafeAreaInsets();
+  const focused = useIsFocused();
+  const styles = useMemo(() => createStyles(theme, darkMode), [theme, darkMode]);
+  const accent = darkMode ? theme.accent : PURPLE;
 
   const isAdmin = user?.role === 'admin';
 
@@ -177,7 +185,6 @@ export default function ManageFeesScreen() {
 
   const [notice, setNotice] = useState('');
 
-  const [refreshKey, setRefreshKey] = useState(0);
 
   const [generationMonth, setGenerationMonth] =
     useState(getTodayIST().slice(0, 7));
@@ -270,7 +277,7 @@ export default function ManageFeesScreen() {
   const loadDashboard = useCallback(
     async (showLoading = true) => {
 
-      if (!canManageFees) {
+      if (!canManageFees || !user?.user_id) {
         setLoading(false);
         setRefreshing(false);
         return;
@@ -327,41 +334,32 @@ export default function ManageFeesScreen() {
         }
       }
 
-    }, [year, canManageFees]
+    }, [year, canManageFees, user?.user_id]
   );
 
 
-  useFocusEffect(
+  const reloadScreen = useCallback(() => {
+    setReports(null);
+    setAuditFilter('all');
+    setAuditSearch('');
+    setExpandedAudit([]);
+    setSelectedMember(null);
+    setMemberData(null);
+    setSelectedMonths([]);
+    setConfirmation(null);
+    setNotice('');
 
-    useCallback(() => {
+    void loadDashboard();
 
-      setReports(null);
-      setAuditFilter('all');
-      setAuditSearch('');
-      setExpandedAudit([]);
-      setSelectedMember(null);
-      setMemberData(null);
-      setSelectedMonths([]);
-      setConfirmation(null);
-      setNotice('');
+  }, [loadDashboard]);
 
-      void loadDashboard();
-
-      return () => {
-
-        screenRequest.current += 1;
-        memberRequest.current += 1;
-
-      };
-
-    }, [
-      loadDashboard,
-      refreshKey,
-      user?.user_id,
-    ])
-
-  );
-
+  useFocusEffect(useCallback(() => {
+    reloadScreen();
+    return () => {
+      screenRequest.current += 1;
+      memberRequest.current += 1;
+    };
+  }, [reloadScreen]));
 
   // ========================================
   // YEAR AND REFRESH
@@ -397,7 +395,7 @@ export default function ManageFeesScreen() {
     if (busy) return;
 
     setRefreshing(true);
-    setRefreshKey(previous => previous + 1);
+    reloadScreen();
   };
 
 
@@ -1297,8 +1295,8 @@ export default function ManageFeesScreen() {
   const renderCorrectionInputs = () => confirmation?.reasonRequired ? (
     <View>
       <Text style={styles.label}>Reason (5–500 characters)</Text>
-      <TextInput style={styles.input} value={reason} onChangeText={setReason} multiline maxLength={500} placeholder="Explain the correction" />
-      {confirmation.dateRequired && <><Text style={styles.label}>Correct payment date</Text><TextInput style={styles.input} value={correctionDate} onChangeText={setCorrectionDate} maxLength={10} placeholder="YYYY-MM-DD" /></>}
+      <TextInput style={styles.input} value={reason} onChangeText={setReason} multiline maxLength={500} placeholderTextColor={theme.placeholder} placeholder="Explain the correction" />
+      {confirmation.dateRequired && <><Text style={styles.label}>Correct payment date</Text><TextInput style={styles.input} value={correctionDate} onChangeText={setCorrectionDate} maxLength={10} placeholderTextColor={theme.placeholder} placeholder="YYYY-MM-DD" /></>}
     </View>
   ) : null;
   const confirmationInvalid = !!confirmation?.reasonRequired && (reason.trim().length < 5 || reason.trim().length > 500 || (!!confirmation.dateRequired && !validPaymentDate(correctionDate)));
@@ -1328,16 +1326,16 @@ export default function ManageFeesScreen() {
     switch (status) {
 
       case 'paid':
-        return '#059669';
+        return darkMode ? theme.success : '#059669';
 
       case 'due':
-        return '#DC2626';
+        return darkMode ? theme.danger : '#DC2626';
 
       case 'deleted':
-        return '#B45309';
+        return darkMode ? theme.warning : '#B45309';
 
       default:
-        return '#6B7280';
+        return darkMode ? theme.subtitle : '#6B7280';
 
     }
   };
@@ -1376,7 +1374,7 @@ export default function ManageFeesScreen() {
 
         placeholder={placeholder}
 
-        placeholderTextColor="#9CA3AF"
+        placeholderTextColor={darkMode ? theme.placeholder : "#9CA3AF"}
 
         keyboardType={keyboardType}
 
@@ -1403,12 +1401,12 @@ export default function ManageFeesScreen() {
 
     return (
 
-      <View style={styles.center}>
+      <View style={[styles.container, styles.center]}>
 
         <Ionicons
           name="lock-closed-outline"
           size={50}
-          color="#DC2626"
+          color={darkMode ? theme.danger : "#DC2626"}
         />
 
         <Text style={styles.sectionTitle}>
@@ -1446,6 +1444,7 @@ export default function ManageFeesScreen() {
   return (
 
     <View style={styles.container}>
+      {focused && <StatusBar style="light" />}
 
       <ScrollView
 
@@ -1454,7 +1453,7 @@ export default function ManageFeesScreen() {
         keyboardShouldPersistTaps="handled"
 
         contentContainerStyle={
-          styles.scrollContent
+          [styles.scrollContent, { paddingBottom: Math.max(45, insets.bottom + 20) }]
         }
 
         refreshControl={
@@ -1465,9 +1464,9 @@ export default function ManageFeesScreen() {
 
             onRefresh={onRefresh}
 
-            colors={[PURPLE]}
+            colors={[accent]}
 
-            tintColor={PURPLE}
+            tintColor={accent}
 
           />
 
@@ -1481,7 +1480,7 @@ export default function ManageFeesScreen() {
 
           colors={['#2B145A', '#5B3DF5']}
 
-          style={styles.header}
+          style={[styles.header, { paddingTop: insets.top + 22 }]}
 
         >
 
@@ -1597,7 +1596,7 @@ export default function ManageFeesScreen() {
 
             <ActivityIndicator
               size="large"
-              color={PURPLE}
+              color={accent}
             />
 
             <Text style={styles.helperText}>
@@ -1862,7 +1861,7 @@ export default function ManageFeesScreen() {
                     <Ionicons
                       name="settings-outline"
                       size={25}
-                      color={PURPLE}
+                      color={accent}
                     />
 
                   </TouchableOpacity>
@@ -1945,7 +1944,7 @@ export default function ManageFeesScreen() {
                   <Ionicons
                     name="search-outline"
                     size={22}
-                    color="#6B7280"
+                    color={darkMode ? theme.subtitle : "#6B7280"}
                   />
 
                   <TextInput
@@ -1958,7 +1957,7 @@ export default function ManageFeesScreen() {
 
                     placeholder="Search name or ITS number"
 
-                    placeholderTextColor="#9CA3AF"
+                    placeholderTextColor={darkMode ? theme.placeholder : "#9CA3AF"}
 
                   />
 
@@ -1971,7 +1970,7 @@ export default function ManageFeesScreen() {
                       <Ionicons
                         name="close-circle"
                         size={21}
-                        color="#9CA3AF"
+                        color={darkMode ? theme.placeholder : "#9CA3AF"}
                       />
 
                     </TouchableOpacity>
@@ -2059,7 +2058,7 @@ export default function ManageFeesScreen() {
                       <Ionicons
                         name="chevron-forward"
                         size={22}
-                        color={PURPLE}
+                        color={accent}
                       />
 
                     </View>
@@ -2321,7 +2320,7 @@ export default function ManageFeesScreen() {
                 </View>
                 <View style={styles.card}>
                   <View style={styles.auditRow}>
-                    <Ionicons name="document-text-outline" size={28} color="#047857" />
+                    <Ionicons name="document-text-outline" size={28} color={darkMode ? theme.success : "#047857"} />
                     <View style={{ flex: 1 }}>
                       <Text style={styles.memberName}>Annual Excel Report</Text>
                       <Text style={styles.helperText}>Complete fee records for {year}</Text>
@@ -2343,8 +2342,8 @@ export default function ManageFeesScreen() {
                   const logs = reports.logs.filter(log => (auditFilter === 'all' || log.action === auditFilter) && [memberName(log.user_id), log.reason, log.performed_by_name, log.month, auditMonth(log.month), auditType(log.action).label].join(' ').toLowerCase().includes(query));
                   return <>
                     <View style={styles.recordsSummaryRow}>
-                      <View style={[styles.card, styles.recordsSummaryCard]}><Ionicons name="trash-outline" size={23} color="#B91C1C" /><Text style={styles.auditCount}>{reports.deleted.length}</Text><Text style={styles.helperText}>Deleted records</Text></View>
-                      <View style={[styles.card, styles.recordsSummaryCard]}><Ionicons name="time-outline" size={23} color={PURPLE} /><Text style={styles.auditCount}>{reports.logs.length}</Text><Text style={styles.helperText}>Audit activities</Text></View>
+                      <View style={[styles.card, styles.recordsSummaryCard]}><Ionicons name="trash-outline" size={23} color={darkMode ? theme.danger : "#B91C1C"} /><Text style={styles.auditCount}>{reports.deleted.length}</Text><Text style={styles.helperText}>Deleted records</Text></View>
+                      <View style={[styles.card, styles.recordsSummaryCard]}><Ionicons name="time-outline" size={23} color={accent} /><Text style={styles.auditCount}>{reports.logs.length}</Text><Text style={styles.helperText}>Audit activities</Text></View>
                     </View>
                     <Text style={[styles.sectionTitle, styles.recordsHeading]}>Deleted records</Text>
                     {!reports.deleted.length && <View style={styles.card}><Text style={styles.helperText}>No deleted records for {year}.</Text></View>}
@@ -2356,13 +2355,15 @@ export default function ManageFeesScreen() {
                       <TouchableOpacity disabled={busy} onPress={() => adminChange(record, 'restore')} style={[styles.button, { backgroundColor: '#047857' }, busy && styles.disabledButton]}><Ionicons name="refresh-circle-outline" size={20} color="#FFFFFF" /><Text style={styles.buttonText}>Restore record</Text></TouchableOpacity>
                     </View>)}
                     <Text style={[styles.sectionTitle, styles.recordsHeading]}>Audit History ({logs.length}/{reports.logs.length})</Text>
-                    <View style={styles.searchBox}><Ionicons name="search-outline" size={20} color="#6B7280" /><TextInput style={styles.searchInput} value={auditSearch} onChangeText={setAuditSearch} placeholder="Search member, month or reason" placeholderTextColor="#9CA3AF" /></View>
+                    <View style={styles.searchBox}><Ionicons name="search-outline" size={20} color={darkMode ? theme.subtitle : "#6B7280"} /><TextInput style={styles.searchInput} value={auditSearch} onChangeText={setAuditSearch} placeholder="Search member, month or reason" placeholderTextColor={darkMode ? theme.placeholder : "#9CA3AF"} /></View>
                     <View style={styles.recordsFilters}>
-                      {(['all', 'restore', 'reverse_payment', 'soft_delete', 'correct_date'] as AuditFilter[]).map((filter, index) => <TouchableOpacity key={filter} onPress={() => setAuditFilter(filter)} style={[styles.auditChip, auditFilter === filter && { backgroundColor: PURPLE }]}><Text style={{ color: auditFilter === filter ? '#FFFFFF' : '#374151', fontWeight: '600', fontSize: 12 }}>{['All', 'Restored', 'Reversed', 'Deleted', 'Corrected'][index]}</Text></TouchableOpacity>)}
+                      {(['all', 'restore', 'reverse_payment', 'soft_delete', 'correct_date'] as AuditFilter[]).map((filter, index) => <TouchableOpacity key={filter} onPress={() => setAuditFilter(filter)} style={[styles.auditChip, auditFilter === filter && { backgroundColor: PURPLE }]}><Text style={{ color: auditFilter === filter ? '#FFFFFF' : (darkMode ? theme.title : '#374151'), fontWeight: '600', fontSize: 12 }}>{['All', 'Restored', 'Reversed', 'Deleted', 'Corrected'][index]}</Text></TouchableOpacity>)}
                     </View>
                     {!logs.length && <View style={styles.card}><Text style={styles.helperText}>No matching audit activities.</Text></View>}
                     {logs.map(log => {
-                      const meta = auditType(log.action);
+                      const originalMeta = auditType(log.action);
+                      const palette = log.action === 'restore' ? [theme.success, theme.successBackground] : log.action === 'soft_delete' ? [theme.danger, theme.dangerBackground] : log.action === 'reverse_payment' ? [theme.warning, theme.warningBackground] : log.action === 'correct_date' ? [theme.info, theme.infoBackground] : [theme.accent, theme.iconBackground];
+                      const meta = darkMode ? { ...originalMeta, color: palette[0], bg: palette[1] } : originalMeta;
                       const expanded = expandedAudit.includes(log.audit_id);
                       const before = log.before || {};
                       const after = log.after || {};
@@ -2377,12 +2378,12 @@ export default function ManageFeesScreen() {
                         <Text style={styles.auditLabel}>Member</Text><Text style={styles.memberName}>{memberName(log.user_id)}</Text>
                         {typeof (after.amount ?? before.amount) === 'number' && <Text style={styles.auditValue}>Fee amount: {formatFeeAmount(Number(after.amount ?? before.amount))}</Text>}
                         {changed.length > 0 && <View style={styles.auditChanges}>
-                          {changed.map(key => <View key={key} style={{ marginBottom: 8 }}><Text style={styles.auditLabel}>{AUDIT_FIELDS[key]}</Text><View style={styles.auditRow}><View style={{ flex: 1 }}><Text style={styles.auditLabel}>Before</Text><Text style={styles.auditValue}>{auditValue(key, before[key])}</Text></View><Ionicons name="arrow-forward-outline" size={18} color="#6B7280" /><View style={{ flex: 1 }}><Text style={styles.auditLabel}>After</Text><Text style={[styles.auditValue, { color: meta.color }]}>{auditValue(key, after[key])}</Text></View></View></View>)}
+                          {changed.map(key => <View key={key} style={{ marginBottom: 8 }}><Text style={styles.auditLabel}>{AUDIT_FIELDS[key]}</Text><View style={styles.auditRow}><View style={{ flex: 1 }}><Text style={styles.auditLabel}>Before</Text><Text style={styles.auditValue}>{auditValue(key, before[key])}</Text></View><Ionicons name="arrow-forward-outline" size={18} color={darkMode ? theme.subtitle : "#6B7280"} /><View style={{ flex: 1 }}><Text style={styles.auditLabel}>After</Text><Text style={[styles.auditValue, { color: meta.color }]}>{auditValue(key, after[key])}</Text></View></View></View>)}
                         </View>}
                         <Text style={styles.auditLabel}>Reason</Text><Text style={styles.auditValue}>{log.reason || 'No reason recorded'}</Text>
                         <Text style={styles.auditLabel}>Performed by</Text><Text style={styles.auditValue}>{log.performed_by_name || 'Administrator'}</Text><Text style={styles.helperText}>{auditTime(log.performed_at)}</Text>
                         <View style={styles.divider} />
-                        <TouchableOpacity accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpandedAudit(old => expanded ? old.filter(id => id !== log.audit_id) : [...old, log.audit_id])} style={styles.auditRow}><Text style={[styles.linkText, { flex: 1 }]}>{expanded ? 'Hide technical details' : 'View technical details'}</Text><Ionicons name={expanded ? 'chevron-up' : 'chevron-down'} size={20} color={PURPLE} /></TouchableOpacity>
+                        <TouchableOpacity accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpandedAudit(old => expanded ? old.filter(id => id !== log.audit_id) : [...old, log.audit_id])} style={styles.auditRow}><Text style={[styles.linkText, { flex: 1 }]}>{expanded ? 'Hide technical details' : 'View technical details'}</Text><Ionicons name={expanded ? 'chevron-up' : 'chevron-down'} size={20} color={accent} /></TouchableOpacity>
                         {expanded && <View style={styles.auditChanges}><Text style={styles.auditLabel}>Member ID: {log.user_id}</Text><Text style={styles.auditLabel}>Before</Text><Text selectable style={styles.auditRaw}>{JSON.stringify(before, null, 2)}</Text><Text style={styles.auditLabel}>After</Text><Text selectable style={styles.auditRaw}>{JSON.stringify(after, null, 2)}</Text></View>}
                       </View>;
                     })}
@@ -2648,7 +2649,7 @@ export default function ManageFeesScreen() {
 
             <ActivityIndicator
               size="large"
-              color={PURPLE}
+              color={accent}
             />
 
             <Text style={styles.helperText}>
@@ -2680,7 +2681,7 @@ export default function ManageFeesScreen() {
 
         <KeyboardAvoidingView
 
-          style={styles.modalOverlay}
+          style={[styles.modalOverlay, { paddingTop: Math.max(12, insets.top), paddingBottom: Math.max(12, insets.bottom) }]}
 
           behavior={
             Platform.OS === 'ios'
@@ -2729,7 +2730,7 @@ export default function ManageFeesScreen() {
                 <Ionicons
                   name="close"
                   size={26}
-                  color="#374151"
+                  color={darkMode ? theme.title : "#374151"}
                 />
 
               </TouchableOpacity>
@@ -2781,7 +2782,7 @@ export default function ManageFeesScreen() {
 
                   <ActivityIndicator
                     size="large"
-                    color={PURPLE}
+                    color={accent}
                   />
 
                   <Text style={styles.helperText}>
@@ -2954,7 +2955,7 @@ export default function ManageFeesScreen() {
                             <Ionicons
                               name="checkmark-circle-outline"
                               size={42}
-                              color="#059669"
+                              color={darkMode ? theme.success : "#059669"}
                             />
 
                             <Text style={styles.greenValue}>
@@ -3051,8 +3052,8 @@ export default function ManageFeesScreen() {
 
                                         color={
                                           selected
-                                            ? PURPLE
-                                            : '#9CA3AF'
+                                            ? accent
+                                            : (darkMode ? theme.placeholder : '#9CA3AF')
                                         }
 
                                       />
@@ -3176,7 +3177,7 @@ export default function ManageFeesScreen() {
 
                               placeholder="YYYY-MM-DD"
 
-                              placeholderTextColor="#9CA3AF"
+                              placeholderTextColor={darkMode ? theme.placeholder : "#9CA3AF"}
 
                               editable={!busy}
 
@@ -3400,7 +3401,7 @@ export default function ManageFeesScreen() {
 
       >
 
-        <View style={styles.modalOverlay}>
+        <View style={[styles.modalOverlay, { paddingTop: Math.max(12, insets.top), paddingBottom: Math.max(12, insets.bottom) }]}>
 
           <View style={styles.confirmCard}>
 
@@ -3468,24 +3469,24 @@ export default function ManageFeesScreen() {
 // STYLES
 // ========================================
 
-const styles = StyleSheet.create({
+const createStyles = (theme: AppTheme, darkMode: boolean) => StyleSheet.create({
   recordsRefreshButton: { marginHorizontal: 16, minHeight: 48 },
   recordsSummaryRow: { flexDirection: 'row', alignItems: 'stretch', marginHorizontal: 16, marginTop: 14, gap: 12 },
   recordsSummaryCard: { flex: 1, minWidth: 0, marginHorizontal: 0, marginTop: 0 },
   recordsHeading: { marginHorizontal: 16, marginTop: 20 },
   recordsFilters: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginHorizontal: 16, marginTop: 12, marginBottom: 2 },
   auditRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  auditCount: { fontSize: 26, fontWeight: '700', color: '#111827', marginTop: 6 },
-  auditChip: { borderRadius: 20, paddingHorizontal: 12, paddingVertical: 9, backgroundColor: '#EDE9FE' },
+  auditCount: { fontSize: 26, fontWeight: '700', color: darkMode ? theme.title : '#111827', marginTop: 6 },
+  auditChip: { borderRadius: 20, paddingHorizontal: 12, paddingVertical: 9, backgroundColor: darkMode ? theme.iconBackground : '#EDE9FE' },
   auditIcon: { width: 46, height: 46, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
-  auditLabel: { fontSize: 12, color: '#6B7280', fontWeight: '600', marginTop: 6 },
-  auditValue: { fontSize: 14, color: '#1F2937', marginTop: 3 },
-  auditChanges: { backgroundColor: '#F5F5FA', borderRadius: 12, padding: 12, marginVertical: 10 },
-  auditRaw: { fontSize: 12, color: '#374151', marginVertical: 6 },
+  auditLabel: { fontSize: 12, color: darkMode ? theme.subtitle : '#6B7280', fontWeight: '600', marginTop: 6 },
+  auditValue: { fontSize: 14, color: darkMode ? theme.title : '#1F2937', marginTop: 3 },
+  auditChanges: { backgroundColor: darkMode ? theme.surface : '#F5F5FA', borderRadius: 12, padding: 12, marginVertical: 10 },
+  auditRaw: { fontSize: 12, color: darkMode ? theme.title : '#374151', marginVertical: 6 },
 
   container: {
     flex: 1,
-    backgroundColor: '#F5F6FA',
+    backgroundColor: darkMode ? theme.background : '#F5F6FA',
   },
 
   scrollContent: {
@@ -3561,7 +3562,7 @@ const styles = StyleSheet.create({
     minWidth: 0,
     padding: 16,
     borderRadius: 20,
-    elevation: 3,
+    elevation: darkMode ? 0 : 3,
   },
 
   summaryLabel: {
@@ -3578,18 +3579,18 @@ const styles = StyleSheet.create({
   },
 
   card: {
-    backgroundColor: '#FFFFFF',
+    backgroundColor: darkMode ? theme.card : '#FFFFFF',
     marginHorizontal: 16,
     marginTop: 14,
     padding: 17,
     borderRadius: 18,
-    elevation: 2,
+    elevation: darkMode ? 0 : 2,
     shadowColor: '#000000',
     shadowOffset: {
       width: 0,
       height: 2,
     },
-    shadowOpacity: 0.06,
+    shadowOpacity: darkMode ? 0 : 0.06,
     shadowRadius: 5,
   },
 
@@ -3602,38 +3603,38 @@ const styles = StyleSheet.create({
   },
 
   secondary: {
-    color: '#6B7280',
+    color: darkMode ? theme.subtitle : '#6B7280',
     fontSize: 13,
     flexShrink: 1,
   },
 
   value: {
-    color: '#312E81',
+    color: darkMode ? theme.accent : '#312E81',
     fontSize: 15,
     fontWeight: '700',
   },
 
   greenValue: {
-    color: '#059669',
+    color: darkMode ? theme.success : '#059669',
     fontSize: 15,
     fontWeight: '700',
   },
 
   redValue: {
-    color: '#DC2626',
+    color: darkMode ? theme.danger : '#DC2626',
     fontSize: 15,
     fontWeight: '700',
   },
 
   divider: {
     height: 1,
-    backgroundColor: '#F0F0F5',
+    backgroundColor: darkMode ? theme.divider : '#F0F0F5',
     marginVertical: 12,
   },
 
   progressTrack: {
     height: 9,
-    backgroundColor: '#E5E7EB',
+    backgroundColor: darkMode ? theme.disabledBackground : '#E5E7EB',
     borderRadius: 10,
     overflow: 'hidden',
     marginTop: 10,
@@ -3648,7 +3649,7 @@ const styles = StyleSheet.create({
   rateAmount: {
     fontSize: 25,
     fontWeight: '800',
-    color: PURPLE,
+    color: darkMode ? theme.accent : PURPLE,
     marginTop: 5,
   },
 
@@ -3656,14 +3657,14 @@ const styles = StyleSheet.create({
     width: 45,
     height: 45,
     borderRadius: 13,
-    backgroundColor: '#F0ECFF',
+    backgroundColor: darkMode ? theme.iconBackground : '#F0ECFF',
     alignItems: 'center',
     justifyContent: 'center',
   },
 
   tabs: {
     flexDirection: 'row',
-    backgroundColor: '#E9E5FA',
+    backgroundColor: darkMode ? theme.iconBackground : '#E9E5FA',
     marginHorizontal: 16,
     marginTop: 18,
     borderRadius: 14,
@@ -3685,7 +3686,7 @@ const styles = StyleSheet.create({
   tabText: {
     fontSize: 13,
     fontWeight: '700',
-    color: '#6B7280',
+    color: darkMode ? theme.subtitle : '#6B7280',
   },
 
   activeTabText: {
@@ -3695,13 +3696,13 @@ const styles = StyleSheet.create({
   searchBox: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#FFFFFF',
+    backgroundColor: darkMode ? theme.card : '#FFFFFF',
     marginHorizontal: 16,
     marginTop: 16,
     paddingHorizontal: 14,
     borderRadius: 14,
     borderWidth: 1,
-    borderColor: '#E5E7EB',
+    borderColor: darkMode ? theme.border : '#E5E7EB',
     gap: 10,
   },
 
@@ -3709,13 +3710,13 @@ const styles = StyleSheet.create({
     flex: 1,
     paddingVertical: 14,
     fontSize: 14,
-    color: '#1F2937',
+    color: darkMode ? theme.title : '#1F2937',
   },
 
   listHeading: {
     fontSize: 17,
     fontWeight: '700',
-    color: '#1F2937',
+    color: darkMode ? theme.title : '#1F2937',
     marginHorizontal: 18,
     marginTop: 18,
   },
@@ -3730,7 +3731,7 @@ const styles = StyleSheet.create({
     width: 44,
     height: 44,
     borderRadius: 22,
-    backgroundColor: '#EDE9FE',
+    backgroundColor: darkMode ? theme.iconBackground : '#EDE9FE',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -3738,13 +3739,13 @@ const styles = StyleSheet.create({
   avatarText: {
     fontSize: 19,
     fontWeight: '800',
-    color: PURPLE,
+    color: darkMode ? theme.accent : PURPLE,
   },
 
   memberName: {
     fontSize: 16,
     fontWeight: '700',
-    color: '#1F2937',
+    color: darkMode ? theme.title : '#1F2937',
   },
 
   memberStats: {
@@ -3753,7 +3754,7 @@ const styles = StyleSheet.create({
   },
 
   smallLabel: {
-    color: '#6B7280',
+    color: darkMode ? theme.subtitle : '#6B7280',
     fontSize: 11,
     marginBottom: 5,
   },
@@ -3761,12 +3762,12 @@ const styles = StyleSheet.create({
   sectionTitle: {
     fontSize: 18,
     fontWeight: '800',
-    color: '#1F2937',
+    color: darkMode ? theme.title : '#1F2937',
   },
 
   helperText: {
     fontSize: 12,
-    color: '#6B7280',
+    color: darkMode ? theme.subtitle : '#6B7280',
     lineHeight: 19,
     marginTop: 6,
   },
@@ -3809,25 +3810,25 @@ const styles = StyleSheet.create({
   label: {
     fontSize: 13,
     fontWeight: '700',
-    color: '#374151',
+    color: darkMode ? theme.title : '#374151',
     marginTop: 14,
     marginBottom: 8,
   },
 
   input: {
     borderWidth: 1,
-    borderColor: '#D1D5DB',
-    backgroundColor: '#FAFAFC',
+    borderColor: darkMode ? theme.inputBorder : '#D1D5DB',
+    backgroundColor: darkMode ? theme.input : '#FAFAFC',
     borderRadius: 11,
     paddingHorizontal: 13,
     paddingVertical: 12,
     fontSize: 15,
-    color: '#1F2937',
+    color: darkMode ? theme.title : '#1F2937',
   },
 
   disabledInput: {
-    backgroundColor: '#E5E7EB',
-    color: '#6B7280',
+    backgroundColor: darkMode ? theme.disabledBackground : '#E5E7EB',
+    color: darkMode ? theme.subtitle : '#6B7280',
   },
 
   historyRow: {
@@ -3835,12 +3836,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingVertical: 13,
     borderBottomWidth: 1,
-    borderBottomColor: '#F0F0F5',
+    borderBottomColor: darkMode ? theme.divider : '#F0F0F5',
     gap: 10,
   },
 
   rateHistoryAmount: {
-    color: PURPLE,
+    color: darkMode ? theme.accent : PURPLE,
     fontSize: 18,
     fontWeight: '800',
   },
@@ -3851,7 +3852,7 @@ const styles = StyleSheet.create({
   },
 
   errorCard: {
-    backgroundColor: '#FEE2E2',
+    backgroundColor: darkMode ? theme.dangerBackground : '#FEE2E2',
     padding: 15,
     borderRadius: 13,
     marginHorizontal: 16,
@@ -3859,13 +3860,13 @@ const styles = StyleSheet.create({
   },
 
   errorText: {
-    color: '#B91C1C',
+    color: darkMode ? theme.danger : '#B91C1C',
     fontSize: 13,
     lineHeight: 20,
   },
 
   successCard: {
-    backgroundColor: '#DCFCE7',
+    backgroundColor: darkMode ? theme.successBackground : '#DCFCE7',
     padding: 15,
     borderRadius: 13,
     marginHorizontal: 16,
@@ -3873,14 +3874,14 @@ const styles = StyleSheet.create({
   },
 
   successText: {
-    color: '#047857',
+    color: darkMode ? theme.success : '#047857',
     fontSize: 13,
     lineHeight: 20,
     fontWeight: '600',
   },
 
   warningCard: {
-    backgroundColor: '#FEF3C7',
+    backgroundColor: darkMode ? theme.warningBackground : '#FEF3C7',
     padding: 15,
     borderRadius: 13,
     marginHorizontal: 16,
@@ -3888,13 +3889,13 @@ const styles = StyleSheet.create({
   },
 
   warningText: {
-    color: '#92400E',
+    color: darkMode ? theme.warning : '#92400E',
     fontSize: 13,
     lineHeight: 20,
   },
 
   linkText: {
-    color: PURPLE,
+    color: darkMode ? theme.accent : PURPLE,
     fontSize: 13,
     fontWeight: '700',
     marginTop: 8,
@@ -3902,7 +3903,7 @@ const styles = StyleSheet.create({
 
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.55)',
+    backgroundColor: darkMode ? theme.overlay : 'rgba(0,0,0,0.55)',
     alignItems: 'center',
     justifyContent: 'center',
     padding: 12,
@@ -3912,7 +3913,7 @@ const styles = StyleSheet.create({
     width: '100%',
     maxWidth: 650,
     maxHeight: '90%',
-    backgroundColor: '#FFFFFF',
+    backgroundColor: darkMode ? theme.card : '#FFFFFF',
     borderRadius: 22,
     overflow: 'hidden',
   },
@@ -3922,7 +3923,7 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     padding: 18,
     borderBottomWidth: 1,
-    borderBottomColor: '#E5E7EB',
+    borderBottomColor: darkMode ? theme.border : '#E5E7EB',
     gap: 12,
   },
 
@@ -3935,13 +3936,13 @@ const styles = StyleSheet.create({
   modalTitle: {
     fontSize: 20,
     fontWeight: '800',
-    color: '#1F2937',
+    color: darkMode ? theme.title : '#1F2937',
   },
 
   modalSubtitle: {
     fontSize: 15,
     fontWeight: '600',
-    color: PURPLE,
+    color: darkMode ? theme.accent : PURPLE,
     marginTop: 6,
   },
 
@@ -3950,7 +3951,7 @@ const styles = StyleSheet.create({
     height: 40,
     flexShrink: 0,
     borderRadius: 12,
-    backgroundColor: '#F3F4F6',
+    backgroundColor: darkMode ? theme.surface : '#F3F4F6',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -3967,7 +3968,7 @@ const styles = StyleSheet.create({
 
   memberSummary: {
     flexDirection: 'row',
-    backgroundColor: '#F5F3FF',
+    backgroundColor: darkMode ? theme.iconBackground : '#F5F3FF',
     borderRadius: 14,
     padding: 16,
     marginBottom: 20,
@@ -3979,26 +3980,26 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingVertical: 13,
     borderBottomWidth: 1,
-    borderBottomColor: '#F0F0F5',
+    borderBottomColor: darkMode ? theme.divider : '#F0F0F5',
     gap: 8,
   },
 
   monthName: {
     fontSize: 13,
     fontWeight: '700',
-    color: '#374151',
+    color: darkMode ? theme.title : '#374151',
   },
 
   recordNote: {
     fontSize: 10,
-    color: '#6B7280',
+    color: darkMode ? theme.subtitle : '#6B7280',
     marginTop: 4,
   },
 
   recordAmount: {
     fontSize: 13,
     fontWeight: '600',
-    color: '#374151',
+    color: darkMode ? theme.title : '#374151',
     minWidth: 55,
     textAlign: 'right',
   },
@@ -4040,13 +4041,13 @@ const styles = StyleSheet.create({
     marginBottom: 10,
     borderRadius: 12,
     borderWidth: 1,
-    borderColor: '#E5E7EB',
-    backgroundColor: '#FAFAFC',
+    borderColor: darkMode ? theme.border : '#E5E7EB',
+    backgroundColor: darkMode ? theme.input : '#FAFAFC',
   },
 
   selectedMonth: {
-    borderColor: PURPLE,
-    backgroundColor: '#EDE9FE',
+    borderColor: darkMode ? theme.accent : PURPLE,
+    backgroundColor: darkMode ? theme.iconBackground : '#EDE9FE',
   },
 
   disabledMonth: {
@@ -4062,19 +4063,19 @@ const styles = StyleSheet.create({
   optionAmount: {
     fontSize: 15,
     fontWeight: '700',
-    color: PURPLE,
+    color: darkMode ? theme.accent : PURPLE,
     marginTop: 8,
   },
 
   calculator: {
     padding: 17,
-    backgroundColor: '#F3EDFF',
+    backgroundColor: darkMode ? theme.iconBackground : '#F3EDFF',
     borderRadius: 15,
     marginTop: 10,
   },
 
   calculatorAmount: {
-    color: PURPLE,
+    color: darkMode ? theme.accent : PURPLE,
     fontSize: 30,
     fontWeight: '800',
     marginTop: 5,
@@ -4088,28 +4089,28 @@ const styles = StyleSheet.create({
 
   inlineError: {
     padding: 13,
-    backgroundColor: '#FEE2E2',
+    backgroundColor: darkMode ? theme.dangerBackground : '#FEE2E2',
     borderRadius: 12,
     marginBottom: 14,
   },
 
   inlineSuccess: {
     padding: 13,
-    backgroundColor: '#DCFCE7',
+    backgroundColor: darkMode ? theme.successBackground : '#DCFCE7',
     borderRadius: 12,
     marginBottom: 14,
   },
 
   inlineWarning: {
     padding: 13,
-    backgroundColor: '#FEF3C7',
+    backgroundColor: darkMode ? theme.warningBackground : '#FEF3C7',
     borderRadius: 12,
     marginTop: 14,
   },
 
   confirmOverlay: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: 'rgba(0,0,0,0.55)',
+    backgroundColor: darkMode ? theme.overlay : 'rgba(0,0,0,0.55)',
     alignItems: 'center',
     justifyContent: 'center',
     padding: 15,
@@ -4119,7 +4120,7 @@ const styles = StyleSheet.create({
   confirmCard: {
     width: '100%',
     maxWidth: 450,
-    backgroundColor: '#FFFFFF',
+    backgroundColor: darkMode ? theme.card : '#FFFFFF',
     padding: 22,
     borderRadius: 20,
   },
@@ -4127,7 +4128,7 @@ const styles = StyleSheet.create({
   confirmMessage: {
     fontSize: 14,
     lineHeight: 23,
-    color: '#4B5563',
+    color: darkMode ? theme.subtitle : '#4B5563',
     marginTop: 15,
   },
 
@@ -4139,7 +4140,7 @@ const styles = StyleSheet.create({
 
   cancelButton: {
     flex: 1,
-    backgroundColor: '#F3F4F6',
+    backgroundColor: darkMode ? theme.surface : '#F3F4F6',
     padding: 13,
     borderRadius: 10,
     alignItems: 'center',
@@ -4149,7 +4150,7 @@ const styles = StyleSheet.create({
   cancelText: {
     fontSize: 14,
     fontWeight: '700',
-    color: '#374151',
+    color: darkMode ? theme.title : '#374151',
   },
 
   confirmButton: {
