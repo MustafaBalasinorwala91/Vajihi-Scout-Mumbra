@@ -34,6 +34,8 @@ import requests
 import secrets
 import re
 import hmac
+import base64
+import binascii
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -879,6 +881,7 @@ async def cleanup_old_notifications():
     )
     logger.info(f"Deleted {result.deleted_count} old notifications")
 
+
 async def send_email(
     to_email: str,
     subject: str,
@@ -887,9 +890,7 @@ async def send_email(
 ):
     def deliver():
         smtp_email = (os.getenv("SMTP_EMAIL") or "").strip()
-        smtp_password = "".join(
-            (os.getenv("SMTP_PASSWORD") or "").split()
-        )
+        smtp_password = "".join((os.getenv("SMTP_PASSWORD") or "").split())
 
         if not smtp_email or not smtp_password:
             raise ValueError("SMTP configuration missing")
@@ -908,9 +909,7 @@ async def send_email(
             timeout=20,
         ) as server:
             server.ehlo()
-            server.starttls(
-                context=ssl.create_default_context()
-            )
+            server.starttls(context=ssl.create_default_context())
             server.ehlo()
             server.login(smtp_email, smtp_password)
             refused = server.send_message(message)
@@ -925,6 +924,7 @@ async def send_email(
     except Exception as e:
         logger.error("Email delivery failed: %s", type(e).__name__)
         return False
+
 
 async def send_reset_otp_email(
     recipient_email: str,
@@ -949,6 +949,95 @@ def hash_password(password: str) -> str:
 def verify_password(password: str, hashed: str) -> bool:
     """Verify a password against a hash"""
     return bcrypt.checkpw(password.encode("utf-8"), hashed.encode("utf-8"))
+
+
+
+# ============= PROFILE COMPLETION HELPERS =============
+def profile_text(value):
+    return value.strip() if isinstance(value, str) else ""
+
+
+def valid_profile_photo(value):
+    # The existing app saves uploads as image data URLs, at most 4M base64 chars.
+    if not isinstance(value, str) or len(value) > 4_000_100:
+        return False
+    match = re.fullmatch(
+        r"data:image/(?:jpeg|jpg|png|webp|gif|heic|heif);base64,(.+)",
+        value,
+        flags=re.IGNORECASE,
+    )
+    if not match or len(match.group(1)) > 4_000_000:
+        return False
+    try:
+        data = base64.b64decode(match.group(1), validate=True)
+    except (ValueError, binascii.Error):
+        return False
+    # Basic image signature check; this does not identify the person in a photo.
+    return (
+        data.startswith(b"\xff\xd8\xff")
+        or data.startswith(b"\x89PNG\r\n\x1a\n")
+        or data.startswith((b"GIF87a", b"GIF89a"))
+        or (data.startswith(b"RIFF") and data[8:12] == b"WEBP")
+        or (len(data) >= 12 and data[4:8] == b"ftyp"
+            and data[8:12] in (b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"))
+    )
+
+
+def get_profile_issues(profile: dict) -> list[str]:
+    issues = []
+    is_admin = profile.get("role") == "admin"
+    text = lambda key: profile_text(profile.get(key))
+    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+
+    if is_admin:
+        if not text("username"):
+            issues.append("Admin username is missing")
+    elif not re.fullmatch(r"[0-9]{8}", text("its_no")):
+        issues.append("ITS number must be exactly 8 digits")
+
+    if not text("name") or len(text("name")) > 120:
+        issues.append("Enter your full name (maximum 120 characters)")
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", text("email_id")) or len(text("email_id")) > 254:
+        issues.append("Enter a valid email address")
+    if not re.fullmatch(r"[0-9]{10}", text("phone")):
+        issues.append("Phone number must be exactly 10 digits")
+    if not valid_profile_photo(profile.get("picture")):
+        issues.append("Upload a valid profile photograph (JPEG, PNG or supported image)")
+
+    # Personal scout details are compulsory for members, optional for the
+    # organisation's admin account. If entered for admin, they must be valid.
+    if not is_admin or text("age"):
+        age = text("age")
+        if not re.fullmatch(r"[0-9]{1,3}", age) or not 1 <= int(age) <= 120:
+            issues.append("Enter a valid age between 1 and 120")
+    if not is_admin or text("birth_date"):
+        birth = text("birth_date")
+        try:
+            if not re.fullmatch(r"[0-9]{2}/[0-9]{2}/[0-9]{4}", birth):
+                raise ValueError("Invalid date format")
+            dob = datetime.strptime(birth, "%d/%m/%Y").date()
+            if dob > today:
+                raise ValueError("Future birth date")
+        except ValueError:
+            issues.append("Enter a valid birth date (DD/MM/YYYY)")
+    if not is_admin or text("parent_contact"):
+        if not re.fullmatch(r"[0-9]{10}", text("parent_contact")):
+            issues.append("Parent contact must be exactly 10 digits")
+    if not is_admin or text("instrument"):
+        if not text("instrument") or len(text("instrument")) > 100:
+            issues.append("Enter your instrument (maximum 100 characters)")
+    if not is_admin or text("joining_year"):
+        year = text("joining_year")
+        if not re.fullmatch(r"[0-9]{4}", year) or not 1900 <= int(year) <= today.year:
+            issues.append("Enter a valid four-digit joining year")
+
+    return issues
+
+
+def profile_response(user: User) -> dict:
+    data = user.model_dump()
+    issues = get_profile_issues(data)
+    return {**data, "profile_complete": not issues, "profile_issues": issues}
 
 
 async def get_current_user(
@@ -981,7 +1070,19 @@ async def get_current_user(
     )
     if not user_doc:
         raise HTTPException(status_code=404, detail="User not found")
-    return User(**user_doc)
+    user = User(**user_doc)
+    # Enable only after updated mobile/web clients have been tested and released.
+    if os.getenv("REQUIRE_COMPLETE_PROFILE", "false").strip().lower() == "true":
+        allowed = {
+            ("GET", "/api/auth/me"),
+            ("PUT", "/api/profile"),
+            ("POST", "/api/auth/change-password"),
+            ("POST", "/api/notifications/register-token"),
+        }
+        if (request.method, request.url.path.rstrip("/")) not in allowed:
+            if get_profile_issues(user.model_dump()):
+                raise HTTPException(403, "Complete your profile before using this feature")
+    return user
 
 
 async def require_admin(current_user: User = Depends(get_current_user)) -> User:
@@ -1114,21 +1215,9 @@ async def login(login_data: LoginRequest, response: Response):
         max_age=7 * 24 * 60 * 60,
         path="/",
     )
-    # Return user data (without password hash)
+    # Return the complete safe User model, including profile completion status.
     return {
-        "user": {
-            "user_id": user_doc["user_id"],
-            "username": user_doc.get("username"),
-            "its_no": user_doc.get("its_no"),
-            "name": user_doc["name"],
-            "phone": user_doc.get("phone"),
-            "email_id": user_doc.get("email_id"),
-            "picture": user_doc.get("picture"),
-            "role": user_doc["role"],
-            "permissions": user_doc.get("permissions", {}),
-            "tag": user_doc.get("tag"),
-            "created_at": user_doc["created_at"],
-        },
+        "user": profile_response(User(**user_doc)),
         "session_token": session_token,
     }
 
@@ -1136,7 +1225,7 @@ async def login(login_data: LoginRequest, response: Response):
 @api_router.get("/auth/me")
 async def get_me(current_user: User = Depends(get_current_user)):
     """Get current user info"""
-    return current_user
+    return profile_response(current_user)
 
 
 @api_router.post("/auth/logout")
@@ -1263,7 +1352,13 @@ async def reset_rate_limit(scope, limit, seconds):
     key = hashlib.sha256(f"{scope}:{seconds}:{bucket}".encode()).hexdigest()
     try:
         await db.password_reset_limits.update_one(
-            {"_id": key}, {"$inc": {"count": 1}, "$setOnInsert": {"expires_at": now + timedelta(seconds=seconds * 2)}}, upsert=True)
+            {"_id": key},
+            {
+                "$inc": {"count": 1},
+                "$setOnInsert": {"expires_at": now + timedelta(seconds=seconds * 2)},
+            },
+            upsert=True,
+        )
     except DuplicateKeyError:
         await db.password_reset_limits.update_one({"_id": key}, {"$inc": {"count": 1}})
     doc = await db.password_reset_limits.find_one({"_id": key})
@@ -1280,39 +1375,63 @@ async def reset_user(username):
 @api_router.post("/auth/send-reset-otp")
 async def send_reset_otp(data: SendOTPRequest, request: Request):
     user = await reset_user(data.username)
-    await reset_rate_limit("send-ip:" + (request.client.host if request.client else "unknown"), 20, 3600)
+    await reset_rate_limit(
+        "send-ip:" + (request.client.host if request.client else "unknown"), 20, 3600
+    )
     await reset_rate_limit("send-account:" + data.username, 5, 3600)
     if not user or not user.get("email_id"):
-        return {"message": "If the account has a registered email, an OTP will be sent."}
+        return {
+            "message": "If the account has a registered email, an OTP will be sent."
+        }
     now = datetime.now(timezone.utc)
     otp = f"{secrets.randbelow(1000000):06d}"
     salt = secrets.token_hex(16)
     digest = reset_digest(otp, salt)
     key = "secure:" + user["user_id"]
-    doc = {"_id": key, "user_id": user["user_id"], "salt": salt, "digest": digest,
-           "email": user["email_id"], "password_snapshot": user["password_hash"],
-           "attempts": 0, "verified": False, "ready": False,
-           "expires_at": now + timedelta(minutes=10), "next_send": now + timedelta(seconds=60)}
+    doc = {
+        "_id": key,
+        "user_id": user["user_id"],
+        "salt": salt,
+        "digest": digest,
+        "email": user["email_id"],
+        "password_snapshot": user["password_hash"],
+        "attempts": 0,
+        "verified": False,
+        "ready": False,
+        "expires_at": now + timedelta(minutes=10),
+        "next_send": now + timedelta(seconds=60),
+    }
     try:
-        await db.password_reset_otps.replace_one({"_id": key, "next_send": {"$lte": now}}, doc, upsert=True)
+        await db.password_reset_otps.replace_one(
+            {"_id": key, "next_send": {"$lte": now}}, doc, upsert=True
+        )
     except DuplicateKeyError:
         raise HTTPException(429, "Please wait 60 seconds before requesting another OTP")
     if not await send_reset_otp_email(user["email_id"], otp):
         await db.password_reset_otps.delete_one({"_id": key, "salt": salt})
         raise HTTPException(503, "Unable to send OTP. Please try again later.")
-    await db.password_reset_otps.update_one({"_id": key, "salt": salt}, {"$set": {"ready": True}})
+    await db.password_reset_otps.update_one(
+        {"_id": key, "salt": salt}, {"$set": {"ready": True}}
+    )
     return {"message": "If the account has a registered email, an OTP will be sent."}
 
 
 async def check_reset_code(data, request, require_verified=False):
     user = await reset_user(data.username)
-    await reset_rate_limit("check-ip:" + (request.client.host if request.client else "unknown"), 100, 3600)
+    await reset_rate_limit(
+        "check-ip:" + (request.client.host if request.client else "unknown"), 100, 3600
+    )
     await reset_rate_limit("check-account:" + data.username, 30, 3600)
     if not user or not re.fullmatch(r"[0-9]{6}", data.otp):
         raise HTTPException(400, "Invalid or expired OTP")
-    query = {"_id": "secure:" + user["user_id"], "ready": True,
-             "expires_at": {"$gt": datetime.now(timezone.utc)}, "attempts": {"$lt": 5},
-             "email": user.get("email_id"), "password_snapshot": user["password_hash"]}
+    query = {
+        "_id": "secure:" + user["user_id"],
+        "ready": True,
+        "expires_at": {"$gt": datetime.now(timezone.utc)},
+        "attempts": {"$lt": 5},
+        "email": user.get("email_id"),
+        "password_snapshot": user["password_hash"],
+    }
     doc = await db.password_reset_otps.find_one(query)
     if not doc:
         raise HTTPException(400, "Invalid, expired or locked OTP. Request a new code.")
@@ -1328,7 +1447,9 @@ async def check_reset_code(data, request, require_verified=False):
 @api_router.post("/auth/verify-reset-otp")
 async def verify_reset_otp(data: VerifyOTPRequest, request: Request):
     user, query = await check_reset_code(data, request)
-    result = await db.password_reset_otps.update_one(query, {"$set": {"verified": True}})
+    result = await db.password_reset_otps.update_one(
+        query, {"$set": {"verified": True}}
+    )
     if not result.matched_count:
         raise HTTPException(400, "OTP expired or replaced")
     return {"verified": True, "message": "OTP verified successfully"}
@@ -1337,20 +1458,38 @@ async def verify_reset_otp(data: VerifyOTPRequest, request: Request):
 @api_router.post("/auth/reset-password-with-otp")
 async def reset_password_with_otp(data: CompleteResetPasswordRequest, request: Request):
     password = data.new_password
-    if len(password.encode("utf-8")) > 72 or not re.fullmatch(r"(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])(?=.*[@$!%*?&]).{8,}", password):
-        raise HTTPException(400, "Use 8+ characters, uppercase, lowercase, number and special character (maximum 72 UTF-8 bytes)")
+    if len(password.encode("utf-8")) > 72 or not re.fullmatch(
+        r"(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])(?=.*[@$!%*?&]).{8,}", password
+    ):
+        raise HTTPException(
+            400,
+            "Use 8+ characters, uppercase, lowercase, number and special character (maximum 72 UTF-8 bytes)",
+        )
     user, query = await check_reset_code(data, request, require_verified=True)
     password_hash = await asyncio.to_thread(hash_password, password)
+
     async def operation(session):
         query["expires_at"] = {"$gt": datetime.now(timezone.utc)}
         query["verified"] = True
         consumed = await db.password_reset_otps.delete_one(query, session=session)
         if not consumed.deleted_count:
             raise HTTPException(400, "OTP expired or already used")
-        result = await db.users.update_one({"_id": user["_id"], "password_hash": user["password_hash"], "email_id": user.get("email_id"), "username": data.username}, {"$set": {"password_hash": password_hash}}, session=session)
+        result = await db.users.update_one(
+            {
+                "_id": user["_id"],
+                "password_hash": user["password_hash"],
+                "email_id": user.get("email_id"),
+                "username": data.username,
+            },
+            {"$set": {"password_hash": password_hash}},
+            session=session,
+        )
         if not result.matched_count:
             raise HTTPException(409, "Account changed. Request a new OTP.")
-        await db.user_sessions.delete_many({"user_id": user["user_id"]}, session=session)
+        await db.user_sessions.delete_many(
+            {"user_id": user["user_id"]}, session=session
+        )
+
     async with await client.start_session() as session:
         await session.with_transaction(operation)
     return {"message": "Password reset successfully"}
@@ -1362,61 +1501,71 @@ async def update_profile(
     update_data: UpdateProfileRequest,
     current_user: User = Depends(get_current_user),
 ):
-    """Update user profile"""
-    update_dict = {}
-    # CHECK ITS NUMBER DUPLICATE
-    existing = None
-    if update_data.its_no:
-        existing = await db.users.find_one(
-            {
-                "its_no": update_data.its_no,
-                "user_id": {"$ne": current_user.user_id},
-            }
-        )
-        if existing:
-            raise HTTPException(
-                status_code=400,
-                detail="ITS Number already exists",
+    """Validate and save the authenticated user's own profile."""
+    candidate = current_user.model_dump()
+    changes = {}
+    provided = update_data.model_dump(exclude_unset=True)
+    for field in ("name", "phone", "email_id", "picture", "age", "birth_date",
+                  "parent_contact", "instrument", "joining_year"):
+        if field in provided:
+            changes[field] = profile_text(provided[field])
+
+    if current_user.role == "admin":
+        # Keep both admin login fields unchanged. The startup bootstrap looks up
+        # ADMIN_USERNAME, so renaming here could create another admin account.
+        if "its_no" in provided and profile_text(provided["its_no"]) not in {
+            profile_text(current_user.username), profile_text(current_user.its_no)
+        }:
+            raise HTTPException(400, "Admin username cannot be changed from Profile")
+    else:
+        its = profile_text(provided.get("its_no", current_user.its_no))
+        if not re.fullmatch(r"[0-9]{8}", its):
+            raise HTTPException(400, "ITS number must be exactly 8 digits")
+        changes["its_no"] = its
+        changes["username"] = its
+
+    candidate.update(changes)
+    issues = get_profile_issues(candidate)
+    if issues:
+        raise HTTPException(400, "; ".join(issues))
+
+    if current_user.role != "admin":
+        collision = await db.users.find_one({
+            "user_id": {"$ne": current_user.user_id},
+            "$or": [{"its_no": candidate["its_no"]}, {"username": candidate["its_no"]}],
+        }, {"_id": 1})
+        if collision:
+            raise HTTPException(409, "ITS number already exists")
+
+    try:
+        if changes:
+            result = await db.users.update_one(
+                {"user_id": current_user.user_id},
+                {"$set": changes},
             )
-        update_dict["its_no"] = update_data.its_no
-        update_dict["username"] = update_data.its_no
-    # OTHER PROFILE FIELDS
-    if update_data.name:
-        update_dict["name"] = update_data.name
-    if update_data.phone:
-        update_dict["phone"] = update_data.phone
-    if update_data.picture:
-        update_dict["picture"] = update_data.picture
-    if update_data.email_id:
-        update_dict["email_id"] = update_data.email_id
-    if update_data.age:
-        update_dict["age"] = update_data.age
-    if update_data.birth_date:
-        update_dict["birth_date"] = update_data.birth_date
-    if update_data.parent_contact:
-        update_dict["parent_contact"] = update_data.parent_contact
-    if update_data.instrument:
-        update_dict["instrument"] = update_data.instrument
-    if update_data.joining_year:
-        update_dict["joining_year"] = update_data.joining_year
-    # UPDATE DATABASE
-    if update_dict:
-        await db.users.update_one(
-            {"user_id": current_user.user_id},
-            {"$set": update_dict},
-        )
-        # RETURN UPDATED USER
+            if not result.matched_count:
+                raise HTTPException(404, "User not found")
+    except DuplicateKeyError:
+        raise HTTPException(409, "ITS number already exists")
+
     user_doc = await db.users.find_one(
         {"user_id": current_user.user_id},
         {"_id": 0, "password_hash": 0},
     )
-    notification = NotificationRecord(
-        user_id=current_user.user_id,
-        title="Profile Updated",
-        message="Your profile information was updated successfully",
-    )
-    await db.notifications.insert_one(notification.dict())
-    return User(**user_doc)
+    if not user_doc:
+        raise HTTPException(404, "User not found")
+
+    try:
+        notification = NotificationRecord(
+            user_id=current_user.user_id,
+            title="Profile Updated",
+            message="Your profile information was updated successfully",
+        )
+        await db.notifications.insert_one(notification.model_dump())
+    except Exception:
+        logger.warning("Profile saved, but the profile-update notification could not be created")
+
+    return profile_response(User(**user_doc))
 
 
 @api_router.get("/users")
@@ -7565,20 +7714,56 @@ async def get_uniform_dashboard(
 # ============= POSITION / TAG MANAGEMENT =============
 
 DEFAULT_POSITION_TAGS = [
-    {"name": "Captain", "value": "captain", "color": "#D4AF37"},
-    {"name": "Vice Captain", "value": "vice_captain", "color": "#850000"},
-    {"name": "Leader", "value": "leader", "color": "#4CAF50"},
-    {"name": "Group Leader", "value": "g_leader", "color": "#2196F3"},
-    {"name": "Band InCharge", "value": "band_in_charge", "color": "#FF9800"},
+    {
+        "name": "Captain",
+        "value": "captain",
+        "color": "#FFD700",
+    },
+    {
+        "name": "Vice Captain",
+        "value": "vice_captain",
+        "color": "#C4B5FD",
+    },
+    {
+        "name": "Leader",
+        "value": "leader",
+        "color": "#00D084",
+    },
+    {
+        "name": "Group Leader",
+        "value": "g_leader",
+        "color": "#2979FF",
+    },
+    {
+        "name": "Band InCharge",
+        "value": "band_in_charge",
+        "color": "#FF9100",
+    },
     {
         "name": "Instrument InCharge",
         "value": "instrument_in_charge",
-        "color": "#9C27B0",
+        "color": "#B44DFF",
     },
-    {"name": "Trainer", "value": "trainer", "color": "#00ACC1"},
-    {"name": "Secretary", "value": "secretary", "color": "#E91E63"},
-    {"name": "Joint Secretary", "value": "joint_secretary", "color": "#795548"},
-    {"name": "Member", "value": "member", "color": "#607D8B"},
+    {
+        "name": "Trainer",
+        "value": "trainer",
+        "color": "#00D9F5",
+    },
+    {
+        "name": "Secretary",
+        "value": "secretary",
+        "color": "#FF1493",
+    },
+    {
+        "name": "Joint Secretary",
+        "value": "joint_secretary",
+        "color": "#FF5252",
+    },
+    {
+        "name": "Member",
+        "value": "member",
+        "color": "#A3E635",
+    },
 ]
 
 
