@@ -16,7 +16,11 @@ export default function SplashScreen() {
   useEffect(() => {
     if (loading || redirected.current) return;
     redirected.current = true;
-    router.replace(isAuthenticated && user ? '/(tabs)/home' : '/login');
+    if (!isAuthenticated || !user) {
+      router.replace('/login');
+    } else {
+      router.replace(user.profile_complete === true ? '/(tabs)/home' : '/complete-profile');
+    }
   }, [loading, isAuthenticated, user, router]);
 
   return (

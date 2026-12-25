@@ -43,7 +43,6 @@ export default function LoginScreen() {
       }
       await saveUser(data.user, data.session_token);
       setPassword('');
-      router.replace('/(tabs)/home');
       const sessionToken: string = data.session_token;
       void (async () => {
         try {

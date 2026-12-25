@@ -1,5 +1,10 @@
-import React, { useMemo } from 'react';
-import { View, ActivityIndicator } from 'react-native';
+import React, { useMemo, useEffect } from 'react';
+import {
+  View,
+  ActivityIndicator,
+  Appearance,
+  Platform,
+} from 'react-native';
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { DarkTheme, DefaultTheme, ThemeProvider as NavigationThemeProvider } from '@react-navigation/native';
@@ -13,8 +18,16 @@ import { useStartupSound } from '@/hooks/useStartupSound';
 function RootNavigator() {
   useStartupSound();
   const { darkMode, theme, loadingTheme } = useTheme();
+  useEffect(() => {
+    if (loadingTheme || Platform.OS === 'web') return;
+
+    Appearance.setColorScheme(
+      darkMode ? 'dark' : 'light'
+    );
+  }, [darkMode, loadingTheme]);
   const { loading, isAuthenticated, user, hasPermission } = useAuth();
   const signedIn = !loading && isAuthenticated;
+  const needsProfile = signedIn && user?.profile_complete !== true;
   const navigationTheme = useMemo(() => {
     const base = darkMode ? DarkTheme : DefaultTheme;
     return { ...base, colors: { ...base.colors, primary: theme.accent, background: theme.background, card: theme.card, text: theme.title, border: theme.border, notification: theme.danger } };
@@ -34,7 +47,10 @@ function RootNavigator() {
           <Stack.Screen name="signup" />
           <Stack.Screen name="forgot-password" />
         </Stack.Protected>
-        <Stack.Protected guard={signedIn}>
+        <Stack.Protected guard={needsProfile}>
+          <Stack.Screen name="complete-profile" />
+        </Stack.Protected>
+        <Stack.Protected guard={signedIn && !needsProfile}>
           <Stack.Screen name="(tabs)" />
           <Stack.Screen name="settings" />
           <Stack.Screen name="notifications" />

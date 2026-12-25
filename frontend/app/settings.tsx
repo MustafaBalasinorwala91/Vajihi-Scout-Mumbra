@@ -252,10 +252,21 @@ export default function SettingsScreen() {
                     style: 'destructive',
                     onPress: async () => {
                         if (logoutBusy.current) return;
-                        logoutBusy.current = true; setLoggingOut(true);
-                        try { await logout(); router.replace('/login'); }
-                        catch { showDialog('Logout failed', 'Please try again.'); }
-                        finally { logoutBusy.current = false; setLoggingOut(false); }
+
+                        logoutBusy.current = true;
+                        setLoggingOut(true);
+
+                        try {
+                            await logout();
+                        } catch {
+                            showDialog(
+                                'Logout failed',
+                                'Please try again.'
+                            );
+                        } finally {
+                            logoutBusy.current = false;
+                            setLoggingOut(false);
+                        }
                     },
                 },
             ]

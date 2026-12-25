@@ -3,11 +3,12 @@ import { useTheme } from '../../contexts/ThemeContext';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useIsFocused } from '@react-navigation/native';
 import { useAuth } from '../../contexts/AuthContext';
-
+import * as Clipboard from 'expo-clipboard';
 import React, {
   useState,
   useCallback,
   useMemo,
+  useEffect,
 } from 'react';
 
 import {
@@ -73,6 +74,32 @@ export default function FeesScreen() {
     useState(false);
 
   const [error, setError] = useState('');
+  const [copyStatus, setCopyStatus] =
+    useState<'idle' | 'copied' | 'error'>('idle');
+
+  useEffect(() => {
+    if (copyStatus === 'idle') return;
+
+    const timer = setTimeout(() => {
+      setCopyStatus('idle');
+    }, 2500);
+
+    return () => clearTimeout(timer);
+  }, [copyStatus]);
+
+  const copyUpiId = async () => {
+    const upiId = settings?.upi_id?.trim();
+
+    if (!upiId) return;
+
+    try {
+      const success = await Clipboard.setStringAsync(upiId);
+
+      setCopyStatus(success ? 'copied' : 'error');
+    } catch {
+      setCopyStatus('error');
+    }
+  };
 
   const [refreshKey, setRefreshKey] = useState(0);
 
@@ -1097,22 +1124,90 @@ export default function FeesScreen() {
                       </View>
 
                       {!!settings.upi_id && (
-
                         <>
-
-                          <Text style={styles.detailLabel}>
-                            UPI ID
-                          </Text>
-
-                          <Text
-                            selectable
-                            style={styles.detailValue}
+                          <View
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              marginTop: 8,
+                            }}
                           >
+                            <Text
+                              style={[
+                                styles.detailLabel,
+                                { marginTop: 0 },
+                              ]}
+                            >
+                              UPI ID
+                            </Text>
+
+                            <TouchableOpacity
+                              accessibilityRole="button"
+                              accessibilityLabel="Copy UPI ID"
+                              onPress={copyUpiId}
+                              activeOpacity={0.7}
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 6,
+                                backgroundColor:
+                                  copyStatus === 'copied'
+                                    ? theme.successBackground
+                                    : theme.iconBackground,
+                                paddingHorizontal: 12,
+                                paddingVertical: 10,
+                                minHeight: 44,
+                                borderRadius: 10,
+                              }}
+                            >
+                              <Ionicons
+                                name={
+                                  copyStatus === 'copied'
+                                    ? 'checkmark-circle-outline'
+                                    : 'copy-outline'
+                                }
+                                size={17}
+                                color={
+                                  copyStatus === 'copied'
+                                    ? theme.success
+                                    : theme.accent
+                                }
+                              />
+
+                              <Text
+                                accessibilityLiveRegion="polite"
+                                style={{
+                                  fontSize: 12,
+                                  fontWeight: '600',
+                                  color:
+                                    copyStatus === 'copied'
+                                      ? theme.success
+                                      : theme.accent,
+                                }}
+                              >
+                                {copyStatus === 'copied' ? 'Copied!' : 'Copy'}
+                              </Text>
+                            </TouchableOpacity>
+                          </View>
+
+                          <Text selectable style={styles.detailValue}>
                             {settings.upi_id}
                           </Text>
 
+                          {copyStatus === 'error' && (
+                            <Text
+                              accessibilityRole="alert"
+                              style={{
+                                color: theme.danger,
+                                fontSize: 12,
+                                marginTop: 6,
+                              }}
+                            >
+                              Unable to copy. Please try again.
+                            </Text>
+                          )}
                         </>
-
                       )}
 
                       {!!settings.qr_image_url && (

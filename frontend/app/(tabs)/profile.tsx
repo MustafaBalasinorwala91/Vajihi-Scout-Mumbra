@@ -15,6 +15,8 @@ import {
   Alert,
   ActivityIndicator,
   RefreshControl,
+  Platform,
+  Modal,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useTheme } from '../../contexts/ThemeContext';
@@ -24,6 +26,7 @@ import { useRouter, useFocusEffect } from 'expo-router';
 import api from '../../services/api';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { isAxiosError } from 'axios';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
 const InfoField = ({
   icon,
@@ -34,6 +37,7 @@ const InfoField = ({
   placeholder,
   editing,
   saving,
+  readOnly = false,
   formData,
   setFormData,
 }: any) => {
@@ -50,7 +54,7 @@ const InfoField = ({
           {label}
         </Text>
 
-        {editing ? (
+        {editing && !readOnly ? (
           <TextInput
             style={[
               styles.input,
@@ -118,7 +122,9 @@ const InfoField = ({
 };
 
 export default function ProfileScreen() {
-  const { user, logout, checkAuth } = useAuth();
+  const { user, logout, checkAuth, syncProfile } = useAuth();
+  const isAdmin = user?.role === 'admin';
+  const completionRequired = !!user && user.profile_complete !== true;
   const router = useRouter();
   const { theme, darkMode } = useTheme();
   const insets = useSafeAreaInsets();
@@ -126,8 +132,14 @@ export default function ProfileScreen() {
   const saveLock = useRef(false);
   const request = useRef<AbortController | null>(null);
   const [positionTags, setPositionTags] = useState<any[]>([]);
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState(completionRequired);
+  const [profileError, setProfileError] = useState('');
+  useEffect(() => { if (completionRequired) setEditing(true); }, [completionRequired]);
   const [loading, setLoading] = useState(false);
+  const [logoutVisible, setLogoutVisible] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState('');
+  const logoutLock = useRef(false);
   const [refreshing, setRefreshing] =
     useState(false);
 
@@ -142,7 +154,7 @@ export default function ProfileScreen() {
 
 
   const [formData, setFormData] = useState({
-    its_no: user?.its_no || '',
+    its_no: user?.role === 'admin' ? (user.username || user.its_no || '') : (user?.its_no || ''),
     name: user?.name || '',
     phone: user?.phone || '',
     email_id: user?.email_id || '',
@@ -159,7 +171,7 @@ export default function ProfileScreen() {
 
 
     setFormData({
-      its_no: user?.its_no || '',
+      its_no: user?.role === 'admin' ? (user.username || user.its_no || '') : (user?.its_no || ''),
       name: user?.name || '',
       phone: user?.phone || '',
       email_id: user?.email_id || '',
@@ -189,112 +201,106 @@ export default function ProfileScreen() {
   const handlePickImage = async () => {
     if (!editing || saveLock.current) return;
     try {
-      const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (status !== 'granted') { Alert.alert('Permission needed', 'Please grant gallery permission'); return; }
+      if (Platform.OS !== 'web') {
+        const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (status !== 'granted') { setProfileError('Please grant gallery permission.'); return; }
+      }
       const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsEditing: true, aspect: [1, 1], quality: 0.5, base64: true });
       const asset = !result.canceled ? result.assets[0] : undefined;
       if (asset?.base64 && !saveLock.current) {
-        if (asset.base64.length > 4000000) { Alert.alert('Image too large', 'Please choose a smaller image.'); return; }
+        if (asset.base64.length > 4000000) { setProfileError('Image too large. Please choose a smaller image.'); return; }
+        setProfileError('');
         setFormData(previous => ({ ...previous, picture: `data:${asset.mimeType || 'image/jpeg'};base64,${asset.base64}` }));
       }
-    } catch { Alert.alert('Error', 'Unable to open the photo library.'); }
+    } catch { setProfileError('Unable to open the photo library.'); }
   };
 
   const handleSaveProfile = async () => {
     if (saveLock.current || !user || !editing) return;
-    if (!formData.name.trim()) {
-      Alert.alert(
-        'Validation Error',
-        'Name cannot be empty'
-      );
-      return;
-    }
-
-    if (
-      formData.phone &&
-      !/^\d{10}$/.test(formData.phone)
-    ) {
-      Alert.alert(
-        'Validation Error',
-        'Phone number must be 10 digits'
-      );
-      return;
-    }
-
-    if (
-      formData.parent_contact &&
-      !/^\d{10}$/.test(formData.parent_contact)
-    ) {
-      Alert.alert(
-        'Validation Error',
-        'Parent contact must be 10 digits'
-      );
-      return;
-    }
-
-    if (
-      formData.email_id &&
-      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(formData.email_id)
-    ) {
-      Alert.alert(
-        'Validation Error',
-        'Enter valid email address'
-      );
-      return;
-    }
-
-    if (
-      formData.joining_year &&
-      !/^\d{4}$/.test(formData.joining_year)
-    ) {
-      Alert.alert(
-        'Validation Error',
-        'Joining year must be 4 digits'
-      );
-      return;
-    }
-    if (!/^\d{8}$/.test(formData.its_no)) { Alert.alert('Validation Error', 'ITS Number must be 8 digits'); return; }
-    if (formData.age && (!/^\d{1,3}$/.test(formData.age) || Number(formData.age) > 120)) { Alert.alert('Validation Error', 'Enter a valid age'); return; }
-    if (formData.birth_date) {
-      const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(formData.birth_date);
+    setProfileError('');
+    const data = {
+      ...formData,
+      its_no: formData.its_no.trim(),
+      name: formData.name.trim(),
+      email_id: formData.email_id.trim(),
+      phone: formData.phone.trim(),
+      picture: formData.picture.trim(),
+      age: formData.age.trim(),
+      birth_date: formData.birth_date.trim(),
+      parent_contact: formData.parent_contact.trim(),
+      instrument: formData.instrument.trim(),
+      joining_year: formData.joining_year.trim(),
+    };
+    const fail = (message: string) => setProfileError(message);
+    const admin = user.role === 'admin';
+    if (!admin && !/^\d{8}$/.test(data.its_no)) return fail('ITS number must be exactly 8 digits.');
+    if (!data.name || data.name.length > 120) return fail('Enter your full name (maximum 120 characters).');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.email_id) || data.email_id.length > 254) return fail('Enter a valid email address.');
+    if (!/^\d{10}$/.test(data.phone)) return fail('Phone number must be exactly 10 digits.');
+    if (!data.picture || !/^data:image\/(jpeg|jpg|png|webp|gif|heic|heif);base64,./i.test(data.picture)) return fail('Upload a profile photograph using the camera icon above.');
+    if ((!admin || data.age) && (!/^\d{1,3}$/.test(data.age) || Number(data.age) < 1 || Number(data.age) > 120)) return fail('Enter a valid age between 1 and 120.');
+    if (!admin || data.birth_date) {
+      const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(data.birth_date);
       const date = match ? new Date(`${match[3]}-${match[2]}-${match[1]}T00:00:00Z`) : null;
-      if (!match || !date || !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== `${match[3]}-${match[2]}-${match[1]}` || date.getTime() > Date.now()) { Alert.alert('Validation Error', 'Enter a valid birth date (DD/MM/YYYY)'); return; }
+      const today = new Date();
+      const localToday = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+      if (!match || !date || !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== `${match[3]}-${match[2]}-${match[1]}` || date.toISOString().slice(0, 10) > localToday) return fail('Enter a valid birth date (DD/MM/YYYY).');
     }
+    if ((!admin || data.parent_contact) && !/^\d{10}$/.test(data.parent_contact)) return fail('Parent contact must be exactly 10 digits.');
+    if ((!admin || data.instrument) && (!data.instrument || data.instrument.length > 100)) return fail('Enter your instrument.');
+    if ((!admin || data.joining_year) && (!/^\d{4}$/.test(data.joining_year) || Number(data.joining_year) < 1900 || Number(data.joining_year) > new Date().getFullYear())) return fail('Enter a valid four-digit joining year.');
+
     saveLock.current = true;
     setLoading(true);
     try {
-      await api.put('/profile', { ...formData, name: formData.name.trim(), email_id: formData.email_id.trim() });
-      await checkAuth();
+      const token = await AsyncStorage.getItem('session_token');
+      if (!token) throw new Error('Session unavailable');
+      // Admin username is read-only; do not submit a login-identifier change.
+      const { its_no, ...other } = data;
+      const payload = admin ? other : { ...other, its_no };
+      const response = await api.put('/profile', payload, { headers: { Authorization: `Bearer ${token}` } });
+      if (response.data?.user_id !== user.user_id || response.data?.profile_complete !== true) throw new Error('Profile completion not confirmed');
+      await syncProfile(response.data, token);
       setEditing(false);
-      Alert.alert('Success', 'Profile updated successfully');
+      // The root protected route automatically exits the completion page.
+      if (!completionRequired) Alert.alert('Success', 'Profile updated successfully');
     } catch (error) {
       const detail = isAxiosError(error) ? error.response?.data?.detail : undefined;
-      Alert.alert('Unable to save', typeof detail === 'string' ? detail : 'Refresh your profile before retrying.');
-    } finally { saveLock.current = false; setLoading(false); }
+      setProfileError(typeof detail === 'string' ? detail : 'Unable to confirm your profile. Check your connection and try again.');
+    } finally {
+      saveLock.current = false;
+      setLoading(false);
+    }
   };
 
-  const handleLogout = async () => {
-    Alert.alert('Logout', 'Are you sure you want to logout?', [
-      {
-        text: 'Cancel',
-        style: 'cancel',
-      },
-      {
-        text: 'Logout',
-        style: 'destructive',
-        onPress: async () => {
-          await logout();
-          router.replace('/login');
-        },
-      },
-    ]);
+  const handleLogout = () => {
+    setLogoutError('');
+    setLogoutVisible(true);
+  };
+
+  const confirmLogout = async () => {
+    if (logoutLock.current) return;
+
+    logoutLock.current = true;
+    setLoggingOut(true);
+    setLogoutError('');
+
+    try {
+      await logout();
+      setLogoutVisible(false);
+    } catch {
+      setLogoutError('Logout failed. Please try again.');
+    } finally {
+      logoutLock.current = false;
+      setLoggingOut(false);
+    }
   };
   const userId = user?.user_id;
   const loadProfileData = useCallback(async () => {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
-    if (!userId) return;
+    if (!userId || completionRequired) return;
     const options = { signal: controller.signal };
     const results = await Promise.allSettled([
       api.get('/attendance/my-stats/practice', options),
@@ -311,7 +317,7 @@ export default function ProfileScreen() {
     setPracticeStats(stats(0)); setKhidmatStats(stats(1)); setDutiesStats(stats(2));
     const tags = results[3];
     setPositionTags(tags.status === 'fulfilled' && Array.isArray(tags.value.data) ? tags.value.data : []);
-  }, [userId]);
+  }, [userId, completionRequired]);
   useFocusEffect(useCallback(() => {
     setPracticeStats(null); setKhidmatStats(null); setDutiesStats(null); setPositionTags([]);
     void loadProfileData();
@@ -417,14 +423,16 @@ export default function ProfileScreen() {
         >
           <View style={styles.headerTop}>
             <Text style={styles.headerTitle}
-              allowFontScaling={false}>Profile</Text>
+              allowFontScaling={false}>{completionRequired ? 'Complete Profile' : 'Profile'}</Text>
 
-            <TouchableOpacity
-              style={styles.settingsButton}
-              onPress={() => router.push('/settings')}
-            >
-              <Ionicons name="settings-outline" size={28} color="#fff" />
-            </TouchableOpacity>
+            {!completionRequired && (
+              <TouchableOpacity
+                style={styles.settingsButton}
+                onPress={() => router.push('/settings')}
+              >
+                <Ionicons name="settings-outline" size={28} color="#fff" />
+              </TouchableOpacity>
+            )}
           </View>
 
           <View style={styles.profileSection}>
@@ -449,6 +457,11 @@ export default function ProfileScreen() {
                 </View>
               )}
             </TouchableOpacity>
+            {editing && (
+              <Text style={{ color: '#FFFFFF', textAlign: 'center', marginTop: 8 }}>
+                Tap the photo to upload your profile image *
+              </Text>
+            )}
 
             <View style={styles.userInfoWrap}>
               <Text style={styles.userName}
@@ -555,17 +568,25 @@ export default function ProfileScreen() {
               )}
             </View>
 
+            {completionRequired && (
+              <Text style={{ color: theme.subtitle, marginBottom: 16, lineHeight: 20 }}>
+                Complete the required fields marked * and upload your photograph to continue.
+                {isAdmin ? ' The remaining personal scout details are optional for the organisation account.' : ''}
+              </Text>
+            )}
+
             <InfoField
               editing={editing}
               saving={loading}
               formData={formData}
               setFormData={setFormData}
               icon="card-outline"
-              label="ITS Number"
+              label={isAdmin ? 'ITS Number / Username' : (editing ? 'ITS Number *' : 'ITS Number')}
               value={formData.its_no}
               keyName="its_no"
-              keyboard="numeric"
-              placeholder="Enter ITS Number"
+              keyboard={isAdmin ? 'default' : 'numeric'}
+              readOnly={isAdmin}
+              placeholder={isAdmin ? 'Admin username' : 'Enter ITS Number'}
             />
 
             <InfoField
@@ -574,7 +595,7 @@ export default function ProfileScreen() {
               formData={formData}
               setFormData={setFormData}
               icon="person-outline"
-              label="Name"
+              label={editing ? 'Name *' : 'Name'}
               value={formData.name}
               keyName="name"
               placeholder="Enter Name"
@@ -586,7 +607,7 @@ export default function ProfileScreen() {
               formData={formData}
               setFormData={setFormData}
               icon="mail-outline"
-              label="Email"
+              label={editing ? 'Email *' : 'Email'}
               value={formData.email_id}
               keyName="email_id"
               keyboard="email-address"
@@ -599,7 +620,7 @@ export default function ProfileScreen() {
               formData={formData}
               setFormData={setFormData}
               icon="call-outline"
-              label="Phone"
+              label={editing ? 'Phone *' : 'Phone'}
               value={formData.phone}
               keyName="phone"
               keyboard="phone-pad"
@@ -612,7 +633,7 @@ export default function ProfileScreen() {
               formData={formData}
               setFormData={setFormData}
               icon="calendar-outline"
-              label="Age"
+              label={editing && !isAdmin ? 'Age *' : 'Age'}
               value={formData.age}
               keyName="age"
               keyboard="numeric"
@@ -625,7 +646,7 @@ export default function ProfileScreen() {
               formData={formData}
               setFormData={setFormData}
               icon="gift-outline"
-              label="Birth Date"
+              label={editing && !isAdmin ? 'Birth Date *' : 'Birth Date'}
               value={formData.birth_date}
               keyName="birth_date"
               placeholder="DD/MM/YYYY"
@@ -637,7 +658,7 @@ export default function ProfileScreen() {
               formData={formData}
               setFormData={setFormData}
               icon="people-outline"
-              label="Parent Contact"
+              label={editing && !isAdmin ? 'Parent Contact *' : 'Parent Contact'}
               value={formData.parent_contact}
               keyName="parent_contact"
               keyboard="phone-pad"
@@ -650,7 +671,7 @@ export default function ProfileScreen() {
               formData={formData}
               setFormData={setFormData}
               icon="musical-notes-outline"
-              label="Instrument"
+              label={editing && !isAdmin ? 'Instrument *' : 'Instrument'}
               value={formData.instrument}
               keyName="instrument"
               placeholder="Enter Instrument"
@@ -662,7 +683,7 @@ export default function ProfileScreen() {
               formData={formData}
               setFormData={setFormData}
               icon="time-outline"
-              label="Joining Year"
+              label={editing && !isAdmin ? 'Joining Year *' : 'Joining Year'}
               value={formData.joining_year}
               keyName="joining_year"
               keyboard="numeric"
@@ -670,189 +691,201 @@ export default function ProfileScreen() {
             />
           </View>
 
-          <View
-            style={[
-              styles.card,
-              {
-                backgroundColor: theme.card,
-                borderColor: theme.border,
-                ...(darkMode ? { elevation: 0, shadowOpacity: 0 } : {}),
-              },
-            ]}
-          >
-            <View style={styles.sectionHeader}>
-              <Text style={[styles.sectionTitle, { color: theme.title }]}>Attendance</Text>
-              <Text style={[styles.monthText, { color: theme.subtitle }]}>
-                My Attendance
-              </Text>
-            </View>
-
-            <View style={styles.attendanceRow}>
-              <View style={styles.attendanceCircleGreen}>
-                <Text
-                  style={[
-                    styles.attendancePercent,
-                    { color: theme.title },
-                  ]}
-                  numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.65}>
-                  {practiceStats ? `${practiceStats.percentage}%` : '—'}
-                </Text>
-              </View>
-
-              <View>
-                <Text style={[styles.attendanceTitle, { color: theme.title }]}>
-                  Practices
-                </Text>
-
-                <Text style={[styles.attendanceSub, { color: theme.subtitle }]}>
-                  Present: {practiceStats?.present ?? '—'} / {practiceStats?.total ?? '—'}
-                </Text>
-              </View>
-            </View>
-
-            <View style={styles.attendanceRow}>
-              <View style={styles.attendanceCircleOrange}>
-                <Text
-                  style={[
-                    styles.attendancePercent,
-                    { color: theme.title },
-                  ]}
-                  numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.65}>
-                  {khidmatStats ? `${khidmatStats.percentage}%` : '—'}
-                </Text>
-              </View>
-
-              <View>
-                <Text style={[styles.attendanceTitle, { color: theme.title }]}>
-                  Khidmat
-                </Text>
-
-                <Text style={[styles.attendanceSub, { color: theme.subtitle }]}>
-                  Present: {khidmatStats?.present ?? '—'} / {khidmatStats?.total ?? '—'}
-                </Text>
-              </View>
-            </View>
-            <View style={styles.attendanceRow}>
-              <View style={styles.attendanceCirclePurple}>
-                <Text
-                  style={[
-                    styles.attendancePercent,
-                    { color: theme.title },
-                  ]}
-                  numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.65}>
-                  {dutiesStats ? `${dutiesStats.percentage}%` : '—'}
-                </Text>
-              </View>
-
-              <View>
-                <Text style={[styles.attendanceTitle, { color: theme.title }]}>
-                  Duties
-                </Text>
-
-                <Text style={[styles.attendanceSub, { color: theme.subtitle }]}>
-                  Present: {dutiesStats?.present ?? '—'} / {dutiesStats?.total ?? '—'}
-                </Text>
-              </View>
-            </View>
-          </View>
-
-          <View
-            style={[
-              styles.card,
-              {
-                backgroundColor: theme.card,
-                borderColor: theme.border,
-                ...(darkMode ? { elevation: 0, shadowOpacity: 0 } : {}),
-              },
-            ]}
-          >
-            <View style={styles.sectionHeader}>
-              <Text style={[styles.sectionTitle, { color: theme.title }]}>Badges</Text>
-            </View>
-
-            <ScrollView
-              horizontal
-              contentContainerStyle={{ paddingVertical: 4, paddingHorizontal: 2 }}
-              showsHorizontalScrollIndicator={false}
+          {!completionRequired && (<>
+            <View
+              style={[
+                styles.card,
+                {
+                  backgroundColor: theme.card,
+                  borderColor: theme.border,
+                  ...(darkMode ? { elevation: 0, shadowOpacity: 0 } : {}),
+                },
+              ]}
             >
-              {badges.map((badge) => (
-                <BadgeCard
-                  key={badge.id}
-                  title={badge.title}
-                  icon={badge.icon}
-                  type={badge.type}
-                  color={badge.color}
-                  locked={badge.locked}
-                />
-              ))}
-            </ScrollView>
-          </View>
+              <View style={styles.sectionHeader}>
+                <Text style={[styles.sectionTitle, { color: theme.title }]}>Attendance</Text>
+                <Text style={[styles.monthText, { color: theme.subtitle }]}>
+                  My Attendance
+                </Text>
+              </View>
 
-          <View
-            style={[
-              styles.card,
-              {
-                backgroundColor: theme.card,
-                borderColor: theme.border,
-                ...(darkMode ? { elevation: 0, shadowOpacity: 0 } : {}),
-              },
-            ]}
-          >
-            <View style={styles.sectionHeader}>
-              <Text style={[styles.sectionTitle, { color: theme.title }]}>Favorites</Text>
+              <View style={styles.attendanceRow}>
+                <View style={styles.attendanceCircleGreen}>
+                  <Text
+                    style={[
+                      styles.attendancePercent,
+                      { color: theme.title },
+                    ]}
+                    numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.65}>
+                    {practiceStats ? `${practiceStats.percentage}%` : '—'}
+                  </Text>
+                </View>
+
+                <View>
+                  <Text style={[styles.attendanceTitle, { color: theme.title }]}>
+                    Practices
+                  </Text>
+
+                  <Text style={[styles.attendanceSub, { color: theme.subtitle }]}>
+                    Present: {practiceStats?.present ?? '—'} / {practiceStats?.total ?? '—'}
+                  </Text>
+                </View>
+              </View>
+
+              <View style={styles.attendanceRow}>
+                <View style={styles.attendanceCircleOrange}>
+                  <Text
+                    style={[
+                      styles.attendancePercent,
+                      { color: theme.title },
+                    ]}
+                    numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.65}>
+                    {khidmatStats ? `${khidmatStats.percentage}%` : '—'}
+                  </Text>
+                </View>
+
+                <View>
+                  <Text style={[styles.attendanceTitle, { color: theme.title }]}>
+                    Khidmat
+                  </Text>
+
+                  <Text style={[styles.attendanceSub, { color: theme.subtitle }]}>
+                    Present: {khidmatStats?.present ?? '—'} / {khidmatStats?.total ?? '—'}
+                  </Text>
+                </View>
+              </View>
+              <View style={styles.attendanceRow}>
+                <View style={styles.attendanceCirclePurple}>
+                  <Text
+                    style={[
+                      styles.attendancePercent,
+                      { color: theme.title },
+                    ]}
+                    numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.65}>
+                    {dutiesStats ? `${dutiesStats.percentage}%` : '—'}
+                  </Text>
+                </View>
+
+                <View>
+                  <Text style={[styles.attendanceTitle, { color: theme.title }]}>
+                    Duties
+                  </Text>
+
+                  <Text style={[styles.attendanceSub, { color: theme.subtitle }]}>
+                    Present: {dutiesStats?.present ?? '—'} / {dutiesStats?.total ?? '—'}
+                  </Text>
+                </View>
+              </View>
             </View>
 
-            <ScrollView
-              horizontal
-              contentContainerStyle={{ paddingVertical: 4, paddingHorizontal: 2 }}
-              showsHorizontalScrollIndicator={false}
+            <View
+              style={[
+                styles.card,
+                {
+                  backgroundColor: theme.card,
+                  borderColor: theme.border,
+                  ...(darkMode ? { elevation: 0, shadowOpacity: 0 } : {}),
+                },
+              ]}
             >
-              {favourites.map((item) => (
-                <FavouriteItem
-                  key={item.id}
-                  title={item.title}
-                  icon={item.icon}
-                  type={item.type}
-                  color={item.color}
-                />
-              ))}
-            </ScrollView>
-          </View>
+              <View style={styles.sectionHeader}>
+                <Text style={[styles.sectionTitle, { color: theme.title }]}>Badges</Text>
+              </View>
+
+              <ScrollView
+                horizontal
+                contentContainerStyle={{ paddingVertical: 4, paddingHorizontal: 2 }}
+                showsHorizontalScrollIndicator={false}
+              >
+                {badges.map((badge) => (
+                  <BadgeCard
+                    key={badge.id}
+                    title={badge.title}
+                    icon={badge.icon}
+                    type={badge.type}
+                    color={badge.color}
+                    locked={badge.locked}
+                  />
+                ))}
+              </ScrollView>
+            </View>
+
+            <View
+              style={[
+                styles.card,
+                {
+                  backgroundColor: theme.card,
+                  borderColor: theme.border,
+                  ...(darkMode ? { elevation: 0, shadowOpacity: 0 } : {}),
+                },
+              ]}
+            >
+              <View style={styles.sectionHeader}>
+                <Text style={[styles.sectionTitle, { color: theme.title }]}>Favorites</Text>
+              </View>
+
+              <ScrollView
+                horizontal
+                contentContainerStyle={{ paddingVertical: 4, paddingHorizontal: 2 }}
+                showsHorizontalScrollIndicator={false}
+              >
+                {favourites.map((item) => (
+                  <FavouriteItem
+                    key={item.id}
+                    title={item.title}
+                    icon={item.icon}
+                    type={item.type}
+                    color={item.color}
+                  />
+                ))}
+              </ScrollView>
+            </View>
+
+          </>)}
+
+          {editing && !!profileError && (
+            <Text accessibilityRole="alert" style={{ color: theme.danger, backgroundColor: theme.dangerBackground, padding: 12, borderRadius: 10, marginBottom: 12 }}>
+              {profileError}
+            </Text>
+          )}
 
           {editing && (
             <View style={styles.buttonContainer}>
-              <TouchableOpacity
-                style={[
-                  styles.cancelButton,
-                  {
-                    backgroundColor: theme.input,
-                    borderColor: theme.border,
-                  },
-                ]}
-                disabled={loading}
-                onPress={() => {
+              {!completionRequired && (
+                <TouchableOpacity
+                  style={[
+                    styles.cancelButton,
+                    {
+                      backgroundColor: theme.input,
+                      borderColor: theme.border,
+                    },
+                  ]}
+                  disabled={loading}
+                  onPress={() => {
 
-                  setFormData({
-                    its_no: user?.its_no || '',
-                    name: user?.name || '',
-                    phone: user?.phone || '',
-                    email_id: user?.email_id || '',
-                    picture: user?.picture || '',
-                    age: user?.age || '',
-                    birth_date: user?.birth_date || '',
-                    parent_contact: user?.parent_contact || '',
-                    instrument: user?.instrument || '',
-                    joining_year: user?.joining_year || '',
-                  });
+                    setFormData({
+                      its_no: user?.role === 'admin' ? (user.username || user.its_no || '') : (user?.its_no || ''),
+                      name: user?.name || '',
+                      phone: user?.phone || '',
+                      email_id: user?.email_id || '',
+                      picture: user?.picture || '',
+                      age: user?.age || '',
+                      birth_date: user?.birth_date || '',
+                      parent_contact: user?.parent_contact || '',
+                      instrument: user?.instrument || '',
+                      joining_year: user?.joining_year || '',
+                    });
 
-                  setEditing(false);
+                    setEditing(false);
+                    setProfileError('');
 
-                }}
-              >
-                <Text style={[styles.cancelText, { color: theme.title }]}>
-                  Cancel
-                </Text>
-              </TouchableOpacity>
+                  }}
+                >
+                  <Text style={[styles.cancelText, { color: theme.title }]}>
+                    Cancel
+                  </Text>
+                </TouchableOpacity>
+              )}
 
               <TouchableOpacity
                 style={[
@@ -865,7 +898,7 @@ export default function ProfileScreen() {
                 {loading ? (
                   <ActivityIndicator color="#fff" />
                 ) : (
-                  <Text style={styles.saveText}>Save</Text>
+                  <Text style={styles.saveText}>{completionRequired ? 'Save & Continue' : 'Save'}</Text>
                 )}
               </TouchableOpacity>
             </View>
@@ -888,6 +921,149 @@ export default function ProfileScreen() {
           </TouchableOpacity>
         </View>
       </ScrollView>
+      <Modal
+        visible={logoutVisible}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={() => {
+          if (!loggingOut) setLogoutVisible(false);
+        }}
+      >
+        <View
+          style={{
+            flex: 1,
+            backgroundColor: 'rgba(0,0,0,0.65)',
+            justifyContent: 'center',
+            alignItems: 'center',
+            padding: 24,
+          }}
+        >
+          <View
+            accessibilityViewIsModal
+            style={{
+              width: '100%',
+              maxWidth: 380,
+              backgroundColor: theme.card,
+              borderColor: theme.border,
+              borderWidth: 1,
+              borderRadius: 24,
+              padding: 24,
+            }}
+          >
+            <View
+              style={{
+                alignSelf: 'center',
+                width: 64,
+                height: 64,
+                borderRadius: 32,
+                backgroundColor: theme.dangerBackground,
+                justifyContent: 'center',
+                alignItems: 'center',
+                marginBottom: 16,
+              }}
+            >
+              <Ionicons
+                name="log-out-outline"
+                size={30}
+                color={theme.danger}
+              />
+            </View>
+
+            <Text
+              style={{
+                fontSize: rf(22),
+                fontWeight: '700',
+                color: theme.title,
+                textAlign: 'center',
+                marginBottom: 10,
+              }}
+            >
+              Logout
+            </Text>
+
+            <Text
+              style={{
+                fontSize: rf(15),
+                color: theme.subtitle,
+                textAlign: 'center',
+                lineHeight: 22,
+                marginBottom: 24,
+              }}
+            >
+              Are you sure you want to logout?
+            </Text>
+
+            {!!logoutError && (
+              <Text
+                accessibilityRole="alert"
+                style={{
+                  color: theme.danger,
+                  textAlign: 'center',
+                  marginBottom: 16,
+                }}
+              >
+                {logoutError}
+              </Text>
+            )}
+
+            <View style={{ flexDirection: 'row', gap: 12 }}>
+              <TouchableOpacity
+                accessibilityRole="button"
+                disabled={loggingOut}
+                onPress={() => setLogoutVisible(false)}
+                style={{
+                  flex: 1,
+                  paddingVertical: 14,
+                  borderRadius: 14,
+                  backgroundColor: theme.input,
+                  borderWidth: 1,
+                  borderColor: theme.border,
+                  alignItems: 'center',
+                }}
+              >
+                <Text
+                  style={{
+                    color: theme.title,
+                    fontWeight: '600',
+                    fontSize: rf(15),
+                  }}
+                >
+                  Cancel
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                accessibilityRole="button"
+                disabled={loggingOut}
+                onPress={confirmLogout}
+                style={{
+                  flex: 1,
+                  paddingVertical: 14,
+                  borderRadius: 14,
+                  backgroundColor: '#C62D49',
+                  alignItems: 'center',
+                  opacity: loggingOut ? 0.7 : 1,
+                }}
+              >
+                {loggingOut ? (
+                  <ActivityIndicator color="#FFFFFF" />
+                ) : (
+                  <Text
+                    style={{
+                      color: '#FFFFFF',
+                      fontWeight: '600',
+                      fontSize: rf(15),
+                    }}
+                  >
+                    Logout
+                  </Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }

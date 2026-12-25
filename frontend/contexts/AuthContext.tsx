@@ -17,6 +17,8 @@ interface User {
   parent_contact?: string;
   instrument?: string;
   joining_year?: string;
+  profile_complete?: boolean;
+  profile_issues?: string[];
   permissions?: {
     attendance: boolean;
     inventory: boolean;
@@ -32,6 +34,7 @@ interface AuthContextType {
   isAuthenticated: boolean;
   setUser: (user: User | null) => void;
   saveUser: (user: User, token: string) => Promise<void>;
+  syncProfile: (user: User, token: string) => Promise<void>;
   logout: () => Promise<void>;
   checkAuth: () => Promise<void>;
   hasPermission: (permission: Permission) => boolean;
@@ -78,6 +81,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     setHasSession(true); setUserState(userData); setLoading(false);
   }), [enqueue]);
+  // Save the profile response only if the session which sent the request is
+  // still active. A late response must never restore a logged-out account.
+  const syncProfile = useCallback((userData: User, expectedToken: string) => enqueue(async () => {
+    if (!validUser(userData) || userData.profile_complete !== true) throw new Error('Invalid profile response');
+    const [storedUser, storedToken] = await AsyncStorage.multiGet(KEYS);
+    if (!expectedToken || storedToken[1] !== expectedToken) throw new Error('Session changed');
+    const cached: unknown = storedUser[1] ? JSON.parse(storedUser[1]) : null;
+    if (!validUser(cached) || cached.user_id !== userData.user_id) throw new Error('Session changed');
+    await AsyncStorage.setItem('user', JSON.stringify(userData));
+    setUserState(userData);
+  }), [enqueue]);
   const checkAuth = useCallback(() => enqueue(async () => {
     try {
       const entries = await AsyncStorage.multiGet(KEYS);
@@ -123,7 +137,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return user.role === 'admin' || user.permissions?.[permission] === true;
   }, [isAuthenticated, user]);
   useEffect(() => { void checkAuth(); }, [checkAuth]);
-  return <AuthContext.Provider value={{ user, loading, isAuthenticated, setUser, saveUser, logout, checkAuth, hasPermission }}>{children}</AuthContext.Provider>;
+  return <AuthContext.Provider value={{ user, loading, isAuthenticated, setUser, saveUser, syncProfile, logout, checkAuth, hasPermission }}>{children}</AuthContext.Provider>;
 }
 export function useAuth() {
   const context = useContext(AuthContext);

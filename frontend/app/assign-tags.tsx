@@ -137,7 +137,7 @@ export default function AssignTagsScreen() {
       (t) => t.value === tag
     );
 
-    return tagObj?.color || '#999';
+    return tagObj?.color || '#94A3B8';
   };
 
   // ==========================================
@@ -686,9 +686,9 @@ const createStyles = (theme: ReturnType<typeof useTheme>['theme'], darkMode: boo
   },
 
   tagText: {
-    color: '#fff',
-    fontSize: 10,
-    fontWeight: 'bold',
+    color: '#111827',
+    fontSize: 11,
+    fontWeight: '700',
   },
 
   noTag: {

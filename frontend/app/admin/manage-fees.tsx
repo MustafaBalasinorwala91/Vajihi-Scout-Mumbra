@@ -19,7 +19,7 @@ import {
   Platform,
 } from 'react-native';
 
-import { useFocusEffect } from 'expo-router';
+import { Stack, useRouter, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
@@ -143,6 +143,7 @@ export default function ManageFeesScreen() {
   const { theme, darkMode } = useTheme();
   const insets = useSafeAreaInsets();
   const focused = useIsFocused();
+  const router = useRouter();
   const styles = useMemo(() => createStyles(theme, darkMode), [theme, darkMode]);
   const accent = darkMode ? theme.accent : PURPLE;
 
@@ -1442,8 +1443,8 @@ export default function ManageFeesScreen() {
   // ========================================
 
   return (
-
     <View style={styles.container}>
+      <Stack.Screen options={{ headerShown: false }} />
       {focused && <StatusBar style="light" />}
 
       <ScrollView
@@ -1480,17 +1481,54 @@ export default function ManageFeesScreen() {
 
           colors={['#2B145A', '#5B3DF5']}
 
-          style={[styles.header, { paddingTop: insets.top + 22 }]}
+          style={[styles.header, { paddingTop: insets.top + 16 }]}
 
         >
 
-          <Text style={styles.headerTitle}>
-            Organization Fees
-          </Text>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 14,
+            }}
+          >
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel="Go back"
+              onPress={() => {
+                if (router.canGoBack()) {
+                  router.back();
+                } else {
+                  router.replace('/(tabs)/fees');
+                }
+              }}
+              activeOpacity={0.7}
+              style={{
+                width: 46,
+                height: 46,
+                borderRadius: 14,
+                backgroundColor: 'rgba(255,255,255,0.12)',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Ionicons
+                name="arrow-back"
+                size={25}
+                color="#FFFFFF"
+              />
+            </TouchableOpacity>
 
-          <Text style={styles.headerSubtitle}>
-            Vajihi Scout Mumbra
-          </Text>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.headerTitle}>
+                Manage Fees
+              </Text>
+
+              <Text style={styles.headerSubtitle}>
+                Vajihi Scout Mumbra
+              </Text>
+            </View>
+          </View>
 
           <View style={styles.yearSelector}>
 

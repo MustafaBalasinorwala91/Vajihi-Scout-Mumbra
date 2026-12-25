@@ -72,9 +72,12 @@ export default function ForgotPasswordScreen() {
     try {
       const username = its.trim();
       if (stage === 'send') {
-        setLastSent(Date.now());
         await api.post('/auth/send-reset-otp', { username });
-        setOtp(''); setStage('verify');
+
+        setLastSent(Date.now());
+        setOtp('');
+        setStage('verify');
+
         setSuccess(
           'If your account has a registered email, an OTP will be sent. Please check your inbox and Spam folder.'
         );
