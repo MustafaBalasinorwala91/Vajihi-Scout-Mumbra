@@ -11,8 +11,6 @@ from fastapi import (
 from fastapi.responses import FileResponse, StreamingResponse
 from exports.attendance_export import generate_attendance_excel
 from exports.fees_export import generate_fees_excel
-import smtplib
-import ssl
 import asyncio
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -889,38 +887,83 @@ async def send_email(
     html: Optional[str] = None,
 ):
     def deliver():
-        smtp_email = (os.getenv("SMTP_EMAIL") or "").strip()
-        smtp_password = "".join((os.getenv("SMTP_PASSWORD") or "").split())
+        sender = os.getenv("GMAIL_SENDER_EMAIL", "").strip()
+        client_id = os.getenv("GMAIL_CLIENT_ID", "").strip()
+        client_secret = os.getenv("GMAIL_CLIENT_SECRET", "").strip()
+        refresh_token = os.getenv("GMAIL_REFRESH_TOKEN", "").strip()
 
-        if not smtp_email or not smtp_password:
-            raise ValueError("SMTP configuration missing")
+        if not all([sender, client_id, client_secret, refresh_token]):
+            logger.error("Gmail API configuration missing")
+            return False
 
+        # Obtain a fresh access token automatically
+        token_response = requests.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            },
+            timeout=(5, 8),
+            allow_redirects=False,
+        )
+
+        if token_response.status_code != 200:
+            logger.error(
+                "Gmail OAuth refresh failed: HTTP %s",
+                token_response.status_code,
+            )
+            return False
+
+        access_token = token_response.json().get("access_token")
+
+        if not access_token:
+            logger.error("Gmail access token unavailable")
+            return False
+
+        # Preserve existing plain text and HTML email design
         message = MIMEMultipart("alternative")
-        message["From"] = smtp_email
+        message["From"] = sender
         message["To"] = to_email
         message["Subject"] = subject
+
         message.attach(MIMEText(body, "plain", "utf-8"))
+
         if html:
             message.attach(MIMEText(html, "html", "utf-8"))
 
-        with smtplib.SMTP(
-            "smtp.gmail.com",
-            587,
-            timeout=20,
-        ) as server:
-            server.ehlo()
-            server.starttls(context=ssl.create_default_context())
-            server.ehlo()
-            server.login(smtp_email, smtp_password)
-            refused = server.send_message(message)
+        raw_message = base64.urlsafe_b64encode(message.as_bytes()).decode("utf-8")
 
-            if refused:
-                raise RuntimeError("Recipient refused")
+        # Send using Gmail API over HTTPS
+        response = requests.post(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            },
+            json={"raw": raw_message},
+            timeout=(5, 8),
+            allow_redirects=False,
+        )
 
+        if response.status_code != 200:
+            logger.error(
+                "Gmail API delivery failed: HTTP %s",
+                response.status_code,
+            )
+            return False
+
+        if not response.json().get("id"):
+            logger.error("Gmail API response missing message ID")
+            return False
+
+        logger.info("Email successfully accepted by Gmail API")
         return True
 
     try:
         return await asyncio.to_thread(deliver)
+
     except Exception as e:
         logger.error("Email delivery failed: %s", type(e).__name__)
         return False
@@ -951,7 +994,6 @@ def verify_password(password: str, hashed: str) -> bool:
     return bcrypt.checkpw(password.encode("utf-8"), hashed.encode("utf-8"))
 
 
-
 # ============= PROFILE COMPLETION HELPERS =============
 def profile_text(value):
     return value.strip() if isinstance(value, str) else ""
@@ -978,8 +1020,11 @@ def valid_profile_photo(value):
         or data.startswith(b"\x89PNG\r\n\x1a\n")
         or data.startswith((b"GIF87a", b"GIF89a"))
         or (data.startswith(b"RIFF") and data[8:12] == b"WEBP")
-        or (len(data) >= 12 and data[4:8] == b"ftyp"
-            and data[8:12] in (b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"))
+        or (
+            len(data) >= 12
+            and data[4:8] == b"ftyp"
+            and data[8:12] in (b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1")
+        )
     )
 
 
@@ -997,12 +1042,17 @@ def get_profile_issues(profile: dict) -> list[str]:
 
     if not text("name") or len(text("name")) > 120:
         issues.append("Enter your full name (maximum 120 characters)")
-    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", text("email_id")) or len(text("email_id")) > 254:
+    if (
+        not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", text("email_id"))
+        or len(text("email_id")) > 254
+    ):
         issues.append("Enter a valid email address")
     if not re.fullmatch(r"[0-9]{10}", text("phone")):
         issues.append("Phone number must be exactly 10 digits")
     if not valid_profile_photo(profile.get("picture")):
-        issues.append("Upload a valid profile photograph (JPEG, PNG or supported image)")
+        issues.append(
+            "Upload a valid profile photograph (JPEG, PNG or supported image)"
+        )
 
     # Personal scout details are compulsory for members, optional for the
     # organisation's admin account. If entered for admin, they must be valid.
@@ -1081,7 +1131,9 @@ async def get_current_user(
         }
         if (request.method, request.url.path.rstrip("/")) not in allowed:
             if get_profile_issues(user.model_dump()):
-                raise HTTPException(403, "Complete your profile before using this feature")
+                raise HTTPException(
+                    403, "Complete your profile before using this feature"
+                )
     return user
 
 
@@ -1505,8 +1557,17 @@ async def update_profile(
     candidate = current_user.model_dump()
     changes = {}
     provided = update_data.model_dump(exclude_unset=True)
-    for field in ("name", "phone", "email_id", "picture", "age", "birth_date",
-                  "parent_contact", "instrument", "joining_year"):
+    for field in (
+        "name",
+        "phone",
+        "email_id",
+        "picture",
+        "age",
+        "birth_date",
+        "parent_contact",
+        "instrument",
+        "joining_year",
+    ):
         if field in provided:
             changes[field] = profile_text(provided[field])
 
@@ -1514,7 +1575,8 @@ async def update_profile(
         # Keep both admin login fields unchanged. The startup bootstrap looks up
         # ADMIN_USERNAME, so renaming here could create another admin account.
         if "its_no" in provided and profile_text(provided["its_no"]) not in {
-            profile_text(current_user.username), profile_text(current_user.its_no)
+            profile_text(current_user.username),
+            profile_text(current_user.its_no),
         }:
             raise HTTPException(400, "Admin username cannot be changed from Profile")
     else:
@@ -1530,10 +1592,16 @@ async def update_profile(
         raise HTTPException(400, "; ".join(issues))
 
     if current_user.role != "admin":
-        collision = await db.users.find_one({
-            "user_id": {"$ne": current_user.user_id},
-            "$or": [{"its_no": candidate["its_no"]}, {"username": candidate["its_no"]}],
-        }, {"_id": 1})
+        collision = await db.users.find_one(
+            {
+                "user_id": {"$ne": current_user.user_id},
+                "$or": [
+                    {"its_no": candidate["its_no"]},
+                    {"username": candidate["its_no"]},
+                ],
+            },
+            {"_id": 1},
+        )
         if collision:
             raise HTTPException(409, "ITS number already exists")
 
@@ -1563,7 +1631,9 @@ async def update_profile(
         )
         await db.notifications.insert_one(notification.model_dump())
     except Exception:
-        logger.warning("Profile saved, but the profile-update notification could not be created")
+        logger.warning(
+            "Profile saved, but the profile-update notification could not be created"
+        )
 
     return profile_response(User(**user_doc))
 
