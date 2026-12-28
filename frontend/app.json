@@ -2,7 +2,7 @@
   "expo": {
     "name": "Vajihi Scout Mumbra",
     "slug": "vajihi-scout-mumbra",
-    "version": "4.1.0",
+    "version": "4.2.0",
     "orientation": "portrait",
     "icon": "./assets/images/launcher-icon.png",
     "scheme": "vajihiscout",
@@ -17,6 +17,7 @@
     },
     "android": {
       "package": "com.vajihi.scoutmumbra",
+      "googleServicesFile": "./google-services.json",
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/launcher-adaptive.png",
         "backgroundColor": "#250540"

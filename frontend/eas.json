@@ -16,7 +16,17 @@
         "buildType": "apk"
       }
     },
+    "push-test": {
+      "extends": "preview",
+      "channel": "push-test",
+      "environment": "preview",
+      "env": {
+        "VAJIHI_PUSH_TEST": "true",
+        "EXPO_PUBLIC_BACKEND_URL": "http://192.168.0.100:8001"
+      }
+    },
     "production": {
+      "environment": "production",
       "autoIncrement": true,
       "channel": "production",
       "android": {

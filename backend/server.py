@@ -11,6 +11,10 @@ from fastapi import (
 from fastapi.responses import FileResponse, StreamingResponse
 from exports.attendance_export import generate_attendance_excel
 from exports.fees_export import generate_fees_excel
+from announcements import create_announcements_router, ensure_announcement_indexes
+from learning_centre import create_learning_router
+from achievements import create_achievement_router
+from birthdays import birthday_notifications_enabled, birthday_worker
 import asyncio
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -25,6 +29,7 @@ from typing import List, Optional
 import uuid
 import hashlib
 import json
+from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 from datetime import datetime, timezone, timedelta
 import bcrypt
@@ -72,6 +77,7 @@ class User(BaseModel):
     age: Optional[str] = None
     birth_date: Optional[str] = None
     parent_contact: Optional[str] = None
+    full_address: Optional[str] = None
     instrument: Optional[str] = None
     joining_year: Optional[str] = None
     role: str = "member"
@@ -117,6 +123,11 @@ class SavePushTokenRequest(BaseModel):
     expo_push_token: str
 
 
+def push_notifications_enabled():
+    # Enable only on the backend that is ready to send native pushes.
+    return os.getenv("PUSH_NOTIFICATIONS_ENABLED", "false").strip().lower() == "true"
+
+
 class NotificationRecord(BaseModel):
     notification_id: str = Field(
         default_factory=lambda: f"notif_{uuid.uuid4().hex[:12]}"
@@ -125,6 +136,10 @@ class NotificationRecord(BaseModel):
     title: str
     message: str
     is_read: bool = False
+    announcement_id: Optional[str] = None
+    push_status: str = Field(
+        default_factory=lambda: "pending" if push_notifications_enabled() else "disabled"
+    )
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -444,6 +459,7 @@ class UpdateProfileRequest(BaseModel):
     age: Optional[str] = None
     birth_date: Optional[str] = None
     parent_contact: Optional[str] = None
+    full_address: Optional[str] = None
     instrument: Optional[str] = None
     joining_year: Optional[str] = None
 
@@ -810,13 +826,11 @@ ABOUT_SECTION_TYPES = {
 
 
 # ============= NOTIFICATION HELPERS =============
-async def send_push_notification(
-    expo_push_token: str,
-    title: str,
-    body: str,
-):
+async def send_push_notification(expo_push_token, title, *, user_id, session_key, announcement_id=None, body=None):
+    """Return the Expo handoff result, not a promise of device delivery."""
     try:
-        requests.post(
+        response = await asyncio.to_thread(
+            requests.post,
             "https://exp.host/--/api/v2/push/send",
             headers={
                 "Accept": "application/json",
@@ -826,50 +840,196 @@ async def send_push_notification(
             json={
                 "to": expo_push_token,
                 "title": title,
-                "body": body,
+                "body": body if body else "Open Vajihi Scout to view details.",
                 "sound": "default",
+                "priority": "high",
+                "channelId": "default",
+                "ttl": 3600,
+                "data": ({"screen": "announcement", "announcement_id": announcement_id}
+                         if announcement_id else {"screen": "notifications"}),
             },
             timeout=10,
         )
-    except Exception as e:
-        logger.error(f"Push notification failed: {e}")
+        if not response.ok:
+            logger.warning("Expo push request failed: HTTP %s", response.status_code)
+            return "failed"
+        tickets = response.json().get("data", [])
+        if isinstance(tickets, dict):
+            tickets = [tickets]
+        if len(tickets) != 1:
+            logger.warning("Expo returned an unexpected push ticket response")
+            return "unknown"
+        ticket = tickets[0]
+        if ticket.get("status") == "ok":
+            logger.info("Push accepted by Expo. Ticket ID: %s", ticket.get("id"))
+            return "accepted"
+        error = (ticket.get("details") or {}).get("error", "UnknownError")
+        logger.warning("Expo push rejected: %s", error)
+        if error == "DeviceNotRegistered":
+            await db.users.update_one(
+                {
+                    "user_id": user_id,
+                    "expo_push_token": expo_push_token,
+                    "expo_push_session_key": session_key,
+                },
+                {
+                    "$set": {"expo_push_token": None},
+                    "$unset": {"expo_push_session_key": ""},
+                },
+            )
+        return "failed"
+    except Exception as error:
+        # A timeout can occur after Expo accepted the request. Do not blindly
+        # resend an ambiguous handoff and risk duplicate notifications.
+        logger.warning("Push handoff uncertain: %s", type(error).__name__)
+        return "unknown"
+
+def manager_audience(permission, *, member_id=None):
+    recipients = [
+        {"role": "admin"},
+        {f"permissions.{permission}": True},
+    ]
+    if member_id:
+        recipients.append({"user_id": member_id})
+    return {"$or": recipients}
+
+
+async def queue_notifications(title, message, audience, *, session=None, push=True, announcement_id=None, notification_kind=None):
+    """Save one record per existing recipient. Transaction callers pass session."""
+    users = await db.users.find(
+        audience, {"_id": 0, "user_id": 1}, session=session
+    ).to_list(None)
+    user_ids = {user["user_id"] for user in users}
+    records = []
+    for user_id in sorted(user_ids):
+        notice = NotificationRecord(user_id=user_id, title=title, message=message, announcement_id=announcement_id)
+        if not push:
+            notice.push_status = "disabled"
+        record = notice.model_dump()
+        if notification_kind is not None:
+            record["notification_kind"] = notification_kind
+        records.append(record)
+    if records:
+        await db.notifications.insert_many(records, session=session)
+
+
+async def queue_member_notice(user_id, title, message, *, session=None, push=True):
+    await queue_notifications(
+        title, message, {"user_id": user_id}, session=session, push=push
+    )
+
+
+async def notify_after_commit(title, message, audience, *, push=True):
+    # Do not report a successful nontransactional mutation as failed merely
+    # because saving a notification later encounters a database error.
+    try:
+        await queue_notifications(title, message, audience, push=push)
+    except Exception:
+        logger.exception("Notification creation failed after business operation")
 
 
 async def notify_all_users(title: str, message: str):
-    """Create an in-app notification and send push notification to every user."""
-    users = await db.users.find(
-        {},
+    await queue_notifications(title, message, {})
+
+
+async def active_push_registration(user_id):
+    user = await db.users.find_one(
+        {"user_id": user_id, "notifications_enabled": {"$ne": False}},
         {
-            "_id": 0,
-            "user_id": 1,
-            "expo_push_token": 1,
+            "_id": 0, "expo_push_token": 1, "expo_push_session_key": 1,
+            "privacy_mode": 1,
         },
-    ).to_list(10000)
+    )
+    if not user:
+        return None
+    token = user.get("expo_push_token")
+    key = user.get("expo_push_session_key")
+    if not isinstance(token, str) or not isinstance(key, str):
+        return None
+    # New registrations are bound to a live login session. Legacy, revoked
+    # and expired sessions must not receive notifications.
+    sessions = await db.user_sessions.find(
+        {"user_id": user_id, "expires_at": {"$gt": datetime.now(timezone.utc)}},
+        {"_id": 0, "session_token": 1},
+    ).to_list(None)
+    if not any(
+        hmac.compare_digest(hashlib.sha256(row["session_token"].encode()).hexdigest(), key)
+        for row in sessions if isinstance(row.get("session_token"), str)
+    ):
+        return None
+    # Recheck the account after the session lookup (logout or account switch).
+    return await db.users.find_one(
+        {
+            "user_id": user_id,
+            "notifications_enabled": {"$ne": False},
+            "expo_push_token": token,
+            "expo_push_session_key": key,
+        },
+        {"_id": 0, "expo_push_token": 1, "expo_push_session_key": 1, "privacy_mode": 1},
+    )
 
-    notifications = []
 
-    for user in users:
-        notification = NotificationRecord(
-            user_id=user["user_id"],
-            title=title,
-            message=message,
+async def dispatch_one_push():
+    # Never replay old notifications (which have no push_status).
+    # One atomic claim per record also works with multiple backend workers.
+    now = datetime.now(timezone.utc)
+    row = await db.notifications.find_one_and_update(
+        {"push_status": "pending", "created_at": {"$gte": now - timedelta(hours=1)}},
+        {"$set": {"push_status": "sending", "push_attempted_at": now}},
+        sort=[("created_at", 1)],
+        return_document=ReturnDocument.AFTER,
+    )
+    if not row:
+        return False
+    status = "skipped"
+    try:
+        announcement_id = row.get("announcement_id")
+        announcement_active = not announcement_id or await db.announcements.find_one(
+            {"_id": announcement_id, "is_deleted": False}, {"_id": 1}
         )
-        notifications.append(notification.model_dump())
-
-    # Save notifications for everyone
-    if notifications:
-        await db.notifications.insert_many(notifications)
-
-    # Send push notifications to users who have a token
-    for user in users:
-        expo_push_token = user.get("expo_push_token")
-
-        if expo_push_token:
-            await send_push_notification(
-                expo_push_token,
-                title,
-                message,
+        user = await active_push_registration(row["user_id"]) if announcement_active else None
+        if user:
+            status = await send_push_notification(
+                user["expo_push_token"],
+                row["title"] if user.get("privacy_mode") is False else "Vajihi Scout Mumbra",
+                user_id=row["user_id"],
+                session_key=user["expo_push_session_key"],
+                announcement_id=announcement_id,
+                body=(row.get("message") if row.get("notification_kind") == "birthday"
+                      and user.get("privacy_mode") is False else None),
             )
+    except Exception as error:
+        status = "unknown"
+        logger.warning("Notification dispatch failed: %s", type(error).__name__)
+    await db.notifications.update_one(
+        {"_id": row["_id"], "push_status": "sending"},
+        {"$set": {"push_status": status}},
+    )
+    return True
+
+
+async def notification_worker():
+    logger.info("Native push notification worker started")
+    while True:
+        try:
+            # Pending records outside the one-hour delivery window stay in
+            # the app's existing notification history, but are not pushed.
+            await db.notifications.update_many(
+                {
+                    "push_status": "pending",
+                    "created_at": {"$lt": datetime.now(timezone.utc) - timedelta(hours=1)},
+                },
+                {"$set": {"push_status": "expired"}},
+            )
+            if not await dispatch_one_push():
+                await asyncio.sleep(3)
+            else:
+                await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning("Notification worker unavailable: %s", type(error).__name__)
+            await asyncio.sleep(5)
 
 
 async def cleanup_old_notifications():
@@ -1028,7 +1188,18 @@ def valid_profile_photo(value):
     )
 
 
-def get_profile_issues(profile: dict) -> list[str]:
+def full_address_issue(value, *, required):
+    address = profile_text(value)
+    if not address:
+        return "Enter your full residential address" if required else None
+    if not 12 <= len(address) <= 500:
+        return "Enter a full address between 12 and 500 characters"
+    if not re.search(r"(?<![0-9])[1-9][0-9]{5}(?![0-9])", address):
+        return "Include a valid six-digit Indian PIN code in your address"
+    return None
+
+
+def get_profile_issues(profile: dict, *, require_member_address=False) -> list[str]:
     issues = []
     is_admin = profile.get("role") == "admin"
     text = lambda key: profile_text(profile.get(key))
@@ -1053,6 +1224,17 @@ def get_profile_issues(profile: dict) -> list[str]:
         issues.append(
             "Upload a valid profile photograph (JPEG, PNG or supported image)"
         )
+
+    # Rollout flag: enable after clients containing the address input are ready.
+    # A member explicitly submitting an address must supply a valid one even
+    # during the rollout. Admin address is optional, but validated if supplied.
+    address_required = not is_admin and (
+        require_member_address
+        or os.getenv("REQUIRE_MEMBER_ADDRESS", "false").strip().lower() == "true"
+    )
+    address_issue = full_address_issue(profile.get("full_address"), required=address_required)
+    if address_issue:
+        issues.append(address_issue)
 
     # Personal scout details are compulsory for members, optional for the
     # organisation's admin account. If entered for admin, they must be valid.
@@ -1220,6 +1402,7 @@ async def signup(signup_data: SignupRequest):
     notification = NotificationRecord(
         user_id=user_id,
         title="Welcome",
+        push_status="disabled",
         message="Welcome to Vajihi Scout. Your account has been created successfully.",
     )
     await db.notifications.insert_one(notification.dict())
@@ -1229,12 +1412,95 @@ async def signup(signup_data: SignupRequest):
 @api_router.post("/notifications/register-token")
 async def register_push_token(
     data: SavePushTokenRequest,
+    request: Request,
     current_user: User = Depends(get_current_user),
 ):
+    expo_token = data.expo_push_token.strip()
+
+    if not (
+        expo_token.startswith("ExponentPushToken[")
+        or expo_token.startswith("ExpoPushToken[")
+    ) or not expo_token.endswith("]"):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid push token",
+        )
+
+    auth_header = request.headers.get("Authorization", "")
+    scheme, _, bearer_token = auth_header.partition(" ")
+
+    session_token = (
+        bearer_token.strip()
+        if scheme.lower() == "bearer"
+        else request.cookies.get("session_token")
+    )
+
+    if not session_token:
+        raise HTTPException(
+            status_code=401,
+            detail="Session required",
+        )
+
+    session = await db.user_sessions.find_one(
+        {
+            "session_token": session_token,
+            "user_id": current_user.user_id,
+        }
+    )
+
+    if not session:
+        raise HTTPException(
+            status_code=401,
+            detail="Session no longer active",
+        )
+
+    session_key = hashlib.sha256(session_token.encode()).hexdigest()
+
+    # Remove this device from any previously used account.
+    await db.users.update_many(
+        {
+            "expo_push_token": expo_token,
+            "user_id": {"$ne": current_user.user_id},
+        },
+        {
+            "$set": {"expo_push_token": None},
+            "$unset": {"expo_push_session_key": ""},
+        },
+    )
+
     await db.users.update_one(
         {"user_id": current_user.user_id},
-        {"$set": {"expo_push_token": data.expo_push_token}},
+        {
+            "$set": {
+                "expo_push_token": expo_token,
+                "expo_push_session_key": session_key,
+            }
+        },
     )
+
+    # Handle a session being revoked during registration.
+    if not await db.user_sessions.find_one(
+        {
+            "session_token": session_token,
+            "user_id": current_user.user_id,
+        }
+    ):
+        await db.users.update_one(
+            {
+                "user_id": current_user.user_id,
+                "expo_push_session_key": session_key,
+            },
+            {
+                "$set": {"expo_push_token": None},
+                "$unset": {"expo_push_session_key": ""},
+            },
+        )
+
+        raise HTTPException(
+            status_code=401,
+            detail="Session no longer active",
+        )
+
     return {"message": "Push token saved"}
 
 
@@ -1284,16 +1550,23 @@ async def get_me(current_user: User = Depends(get_current_user)):
 async def logout(
     response: Response, request: Request, session_token: Optional[str] = Cookie(None)
 ):
-    """Logout user"""
-    token = session_token
-    # Also check Authorization header
-    if not token:
-        auth_header = request.headers.get("Authorization")
-        if auth_header and auth_header.startswith("Bearer "):
-            token = auth_header.replace("Bearer ", "")
+    """Revoke the supplied session and its associated push registration."""
+    auth_header = request.headers.get("Authorization", "")
+    scheme, _, bearer = auth_header.partition(" ")
+    token = bearer.strip() if scheme.lower() == "bearer" else session_token
     if token:
         await db.user_sessions.delete_one({"session_token": token})
-    # Clear cookie
+        try:
+            session_key = hashlib.sha256(token.encode()).hexdigest()
+            await db.users.update_many(
+                {"expo_push_session_key": session_key},
+                {
+                    "$set": {"expo_push_token": None},
+                    "$unset": {"expo_push_session_key": ""},
+                },
+            )
+        except Exception:
+            logger.warning("Push registration cleanup failed during logout")
     response.delete_cookie(key="session_token", path="/", samesite="lax")
     return {"message": "Logged out successfully"}
 
@@ -1320,6 +1593,10 @@ async def change_password(
     await db.users.update_one(
         {"user_id": current_user.user_id},
         {"$set": {"password_hash": new_password_hash}},
+    )
+    await notify_after_commit(
+        "Account Security Updated", "Your password was changed successfully.",
+        {"user_id": current_user.user_id},
     )
     return {"message": "Password changed successfully"}
 
@@ -1544,6 +1821,10 @@ async def reset_password_with_otp(data: CompleteResetPasswordRequest, request: R
 
     async with await client.start_session() as session:
         await session.with_transaction(operation)
+    await notify_after_commit(
+        "Account Security Updated", "Your password was reset successfully.",
+        {"user_id": user["user_id"]}, push=False,
+    )
     return {"message": "Password reset successfully"}
 
 
@@ -1565,6 +1846,7 @@ async def update_profile(
         "age",
         "birth_date",
         "parent_contact",
+        "full_address",
         "instrument",
         "joining_year",
     ):
@@ -1587,7 +1869,7 @@ async def update_profile(
         changes["username"] = its
 
     candidate.update(changes)
-    issues = get_profile_issues(candidate)
+    issues = get_profile_issues(candidate, require_member_address="full_address" in provided)
     if issues:
         raise HTTPException(400, "; ".join(issues))
 
@@ -1642,8 +1924,29 @@ async def update_profile(
 async def get_all_users(current_user: User = Depends(get_current_user)):
     """Get all users"""
     await require_permission("members", current_user)
-    users = await db.users.find({}, {"_id": 0, "password_hash": 0}).to_list(1000)
+    # Positive allowlist: never return authentication hashes, recovery answers,
+    # device registrations, session data or other internal user fields.
+    fields = {
+        "_id": 0, "user_id": 1, "username": 1, "its_no": 1, "name": 1,
+        "phone": 1, "email_id": 1, "picture": 1, "age": 1, "birth_date": 1,
+        "parent_contact": 1, "instrument": 1, "joining_year": 1, "role": 1,
+        "permissions": 1, "tag": 1, "badge": 1,
+    }
+    users = await db.users.find({}, fields).to_list(1000)
     return users
+
+
+@api_router.get("/members-directory")
+async def get_members_directory(current_user: User = Depends(get_current_user)):
+    # The signed-in directory contains summaries only. Contact details and ITS
+    # numbers have separate authorization checks at the profile endpoint.
+    return await db.users.find(
+        {"role": "member"},
+        {
+            "_id": 0, "user_id": 1, "name": 1, "picture": 1,
+            "instrument": 1, "tag": 1, "badge": 1, "role": 1,
+        },
+    ).sort([("name", 1), ("user_id", 1)]).to_list(1000)
 
 
 @api_router.get("/attendance/members")
@@ -1736,6 +2039,13 @@ async def update_about_settings(
         {"_id": 0},
     )
 
+    if not existing or any(
+        existing.get(k) != v for k, v in update_dict.items()
+        if k not in {"updated_by", "updated_at"}
+    ):
+        await notify_after_commit(
+            "About Updated", "The organisation information has been updated.", {}
+        )
     return updated
 
 
@@ -1840,6 +2150,9 @@ async def create_about_content(
 
     await db.about_content.insert_one(content.model_dump())
 
+    await notify_after_commit(
+        "About Content Added", f"{section_type.title()}: {title} has been added.", {}
+    )
     return {
         "message": "About content created successfully",
         "content": content.model_dump(),
@@ -1903,6 +2216,10 @@ async def update_about_content(
         {"_id": 0},
     )
 
+    if any(existing.get(k) != v for k, v in update_dict.items() if k != "updated_at"):
+        await notify_after_commit(
+            "About Content Updated", "An entry in the About section was updated.", {}
+        )
     return {
         "message": "About content updated successfully",
         "content": updated,
@@ -1923,6 +2240,9 @@ async def delete_about_content(
             detail="About content not found",
         )
 
+    await notify_after_commit(
+        "About Content Removed", "An entry was removed from the About section.", {}
+    )
     return {
         "message": "About content deleted successfully",
         "content_id": content_id,
@@ -1985,6 +2305,12 @@ async def mark_attendance(
             {"attendance_id": existing["attendance_id"]},
             {"$set": {"status": attendance.status, "marked_by": current_user.user_id}},
         )
+        if existing.get("status") != attendance.status:
+            await notify_after_commit(
+                "Attendance Updated",
+                f"Your {attendance.attendance_type} attendance for {attendance.date} is now {attendance.status}.",
+                {"user_id": attendance.user_id},
+            )
         return {"message": "Attendance updated"}
     else:
         new_attendance = AttendanceRecord(
@@ -1996,6 +2322,11 @@ async def mark_attendance(
             marked_by=current_user.user_id,
         )
         await db.attendance.insert_one(new_attendance.dict())
+        await notify_after_commit(
+            "Attendance Marked",
+            f"Your {attendance.attendance_type} attendance for {attendance.date} was marked {attendance.status}.",
+            {"user_id": attendance.user_id},
+        )
         return {"message": "Attendance marked"}
 
 
@@ -2099,18 +2430,6 @@ async def mark_bulk_attendance(
         if not previous or previous["fingerprint"] != fingerprint:
             raise HTTPException(409, "Conflicting attendance submission")
         response, created = previous["result"], False
-    if created:
-        for record in data.records:
-            try:
-                user = await db.users.find_one({"user_id": record.user_id})
-                if user and user.get("expo_push_token"):
-                    await send_push_notification(
-                        user["expo_push_token"],
-                        "Attendance Updated",
-                        f"Your {data.attendance_type} attendance for {data.date} marked {record.status}",
-                    )
-            except Exception:
-                logger.warning("Attendance push notification failed")
     return response
 
 
@@ -2119,7 +2438,7 @@ async def get_my_notifications(current_user: User = Depends(get_current_user)):
     notifications = (
         await db.notifications.find(
             {"user_id": current_user.user_id},
-            {"_id": 0},
+            {"_id": 0, "push_status": 0, "push_attempted_at": 0},
         )
         .sort("created_at", -1)
         .to_list(100)
@@ -2318,6 +2637,10 @@ async def delete_attendance_session(
             )
         await db.attendance.delete_many({"session_id": session_id}, session=tx)
         await db.attendance_sessions.delete_one({"session_id": session_id}, session=tx)
+        await queue_notifications(
+            "Attendance Removed", "An attendance session affecting your record was removed.",
+            {"user_id": {"$in": list({row["user_id"] for row in rows})}}, session=tx,
+        )
         return {"message": "Attendance session deleted"}
 
     async with await client.start_session() as tx:
@@ -2461,6 +2784,18 @@ async def update_attendance_session(
             },
             session=tx,
         )
+        previous_rows = {row["attendance_id"]: row for row in rows}
+        changes = [
+            NotificationRecord(
+                user_id=previous_rows[record.attendance_id]["user_id"],
+                title="Attendance Updated",
+                message=f"Your {session['attendance_type']} attendance for {session['date']} is now {record.status}.",
+            ).model_dump()
+            for record in data.records
+            if previous_rows[record.attendance_id].get("status") != record.status
+        ]
+        if changes:
+            await db.notifications.insert_many(changes, session=tx)
         return {"message": "Attendance updated successfully", "updated_count": len(ids)}
 
     async with await client.start_session() as tx:
@@ -2702,6 +3037,17 @@ async def apply_fee_admin_change(
             detail=("Fee record changed. Refresh and try again."),
         )
 
+    title = {
+        "soft_delete": "Fee Record Removed",
+        "correct_date": "Fee Record Corrected",
+        "reverse_payment": "Fee Payment Reversed",
+        "restore": "Fee Record Restored",
+    }.get(action, "Fee Record Updated")
+    await queue_member_notice(
+        existing["user_id"], title,
+        f"Your fee record for {existing['month']} has been updated. Check Fees for details.",
+        session=session,
+    )
     return {
         "message": "Fee record updated successfully",
         "fee_id": existing["fee_id"],
@@ -2998,6 +3344,12 @@ async def update_fee_settings(
             session=session,
         )
 
+        if effective_month:
+            await queue_notifications(
+                "Fee Settings Updated",
+                f"The monthly fee rate was updated, effective {effective_month}.",
+                {"role": "member"}, session=session,
+            )
         return {
             "message": "Fee settings updated successfully",
             "effective_month": effective_month,
@@ -4087,6 +4439,7 @@ async def generate_fee_records(current_user: User, *, month=None, year=None):
             session=session,
         ).to_list(None)
         created = 0
+        created_by_member = {}
         for m in months:
             for user in users:
                 fee = FeeRecord(
@@ -4102,7 +4455,19 @@ async def generate_fee_records(current_user: User, *, month=None, year=None):
                     upsert=True,
                     session=session,
                 )
-                created += int(result.upserted_id is not None)
+                if result.upserted_id is not None:
+                    created += 1
+                    created_by_member.setdefault(user["user_id"], []).append(m)
+        notices = [
+            NotificationRecord(
+                user_id=user_id,
+                title="Fees Generated",
+                message=f"New fee records are available for {', '.join(new_months)}.",
+            ).model_dump()
+            for user_id, new_months in created_by_member.items()
+        ]
+        if notices:
+            await db.notifications.insert_many(notices, session=session)
         skipped = len(users) * len(months) - created
         if month is not None:
             return {
@@ -4236,27 +4601,21 @@ async def uniform_stock_write(query, update, *, session):
 
 
 async def run_uniform_transaction(operation):
-    # Serialize uniform mutations, including checks for records not yet present.
+    # Each notification record is committed with the uniform mutation.
+    # No outbound network requests are made inside the transaction.
     async def callback(session):
-        notices = []
-
-        async def queue_notice(title, message):
-            notices.append((title, message))
+        async def queue_notice(title, message, audience=None):
+            await queue_notifications(
+                title, message, {} if audience is None else audience, session=session
+            )
 
         await db.uniform_mutation_lock.update_one(
             {"_id": "uniforms"}, {"$inc": {"revision": 1}}, upsert=True, session=session
         )
-        result = await operation(session, queue_notice)
-        return result, notices
+        return await operation(session, queue_notice)
 
     async with await client.start_session() as session:
-        result, notices = await session.with_transaction(callback)
-    for title, message in notices:
-        try:
-            await notify_all_users(title, message)
-        except Exception:
-            logger.exception("Uniform notification failed after commit")
-    return result
+        return await session.with_transaction(callback)
 
 
 @api_router.post("/uniforms/catalog")
@@ -4633,10 +4992,11 @@ async def update_uniform_catalog(
             {"catalog_id": catalog_id}, {"_id": 0}, session=session
         )
 
-        await queue_notice(
-            "Uniform Updated",
-            f"{updated_catalog['name']} has been updated.",
-        )
+        if any(existing.get(k) != v for k, v in update_data.items() if k != "updated_at"):
+            await queue_notice(
+                "Uniform Updated",
+                f"{updated_catalog['name']} has been updated.",
+            )
 
         return {"message": "Catalog updated successfully"}
 
@@ -4673,6 +5033,7 @@ async def delete_uniform_catalog(
                 status_code=404,
                 detail="Catalog item not found",
             )
+        await queue_notice("Uniform Removed", "An item was removed from the uniform catalogue.")
         return {"message": "Catalog deleted successfully"}
 
     return await run_uniform_transaction(operation)
@@ -4745,6 +5106,7 @@ async def create_uniform_inventory(
             f"New stock added for {catalog.get('name', 'uniform')} - "
             f"{component.get('name', 'component')} ({data.size}), "
             f"quantity: {data.total_quantity}.",
+            manager_audience("uniforms"),
         )
 
         return inventory
@@ -4932,10 +5294,12 @@ async def update_uniform_inventory(
 
         uniform_name = catalog.get("name", "uniform") if catalog else "uniform"
 
-        await queue_notice(
-            "Uniform Stock Updated",
-            f"{uniform_name} - {component_name} ({existing.get('size', 'size')}) stock was updated.",
-        )
+        if any(existing.get(k) != v for k, v in update_data.items() if k != "updated_at"):
+            await queue_notice(
+                "Uniform Stock Updated",
+                f"{uniform_name} - {component_name} ({existing.get('size', 'size')}) stock was updated.",
+                manager_audience("uniforms"),
+            )
 
         return {"message": "Inventory updated successfully"}
 
@@ -5205,6 +5569,10 @@ async def return_uniform(
         # ========================================================
         # RESPONSE
         # ========================================================
+        await queue_notice(
+            "Uniform Returned", "A uniform return was recorded. Check your uniform assignments.",
+            manager_audience("uniforms", member_id=assignment["user_id"]),
+        )
         return {
             "message": ("Uniform components returned successfully"),
             "assignment_id": assignment_id,
@@ -5287,6 +5655,10 @@ async def delete_uniform_inventory(
                 "inventory_id": inventory_id,
             },
             session=session,
+        )
+        await queue_notice(
+            "Uniform Stock Removed", "A uniform stock record was removed.",
+            manager_audience("uniforms"),
         )
         return {"message": "Inventory deleted successfully"}
 
@@ -5618,6 +5990,10 @@ async def assign_uniform(
             remarks=data.remarks,
         )
         await db.member_uniforms.insert_one(assignment.model_dump(), session=session)
+        await queue_notice(
+            "Uniform Assigned", f"{catalog['name']} has been assigned. Check uniform assignments.",
+            {"user_id": data.user_id},
+        )
         return assignment
 
     return await run_uniform_transaction(operation)
@@ -6371,6 +6747,10 @@ async def create_uniform_repair(
             },
             session=session,
         )
+        await queue_notice(
+            "Uniform Repair Requested", "A uniform repair request was recorded.",
+            manager_audience("uniforms", member_id=assignment["user_id"]),
+        )
         return repair
 
     return await run_uniform_transaction(operation)
@@ -6616,6 +6996,11 @@ async def update_uniform_repair(
             },
             session=session,
         )
+        if any(repair.get(k) != v for k, v in update_data.items() if k not in {"updated_at", "updated_by"}):
+            await queue_notice(
+                "Uniform Repair Updated", "A uniform repair request was updated.",
+                manager_audience("uniforms", member_id=repair["user_id"]),
+            )
         return {
             "message": "Repair updated successfully",
             "repair": updated,
@@ -6848,6 +7233,10 @@ async def complete_uniform_repair(
             },
             session=session,
         )
+        await queue_notice(
+            "Uniform Repair Completed", "A uniform repair was completed.",
+            manager_audience("uniforms", member_id=repair["user_id"]),
+        )
         return {
             "message": "Repair completed successfully",
             "repair_id": repair_id,
@@ -6887,6 +7276,10 @@ async def delete_uniform_repair(
                 "repair_id": repair_id,
             },
             session=session,
+        )
+        await queue_notice(
+            "Uniform Repair Removed", "A uniform repair record was removed.",
+            manager_audience("uniforms", member_id=repair["user_id"]),
         )
         return {
             "message": "Repair deleted successfully",
@@ -7184,6 +7577,10 @@ async def purchase_uniform_stock(
                 status_code=500,
                 detail="Failed to update inventory after purchase",
             )
+        await queue_notice(
+            "Uniform Stock Purchased", "A uniform stock purchase was recorded.",
+            manager_audience("uniforms"),
+        )
         return {
             "message": "Purchase added successfully",
             "purchase_id": purchase["purchase_id"],
@@ -7536,8 +7933,8 @@ async def update_inventory_item(
             await db.inventory_items.update_one(
                 {"_id": item["_id"]}, {"$set": updates}, session=session
             )
-        return {k: v for k, v in {**item, **updates}.items() if k != "_id"}, bool(
-            updates
+        return {k: v for k, v in {**item, **updates}.items() if k != "_id"}, any(
+            item.get(k) != v for k, v in updates.items() if k != "updated_at"
         )
 
     updated, changed = await inventory_transaction(mutate)
@@ -7571,6 +7968,11 @@ async def delete_inventory_item(
             {"$set": {"active": False, "updated_at": datetime.now(timezone.utc)}},
             session=session,
         )
+        if item.get("active") is not False:
+            await queue_notifications(
+                "Inventory Item Removed", f"{item['name']} was removed from inventory.",
+                {}, session=session,
+            )
         return {"message": "Inventory item deleted successfully"}
 
     return await inventory_transaction(mutate)
@@ -7629,6 +8031,10 @@ async def assign_inventory_item(
         )
         await db.inventory_assignments.insert_one(
             assignment.model_dump(), session=session
+        )
+        await queue_member_notice(
+            data.user_id, "Inventory Assigned", f"{item['name']} was assigned to you.",
+            session=session,
         )
         return assignment
 
@@ -7690,6 +8096,11 @@ async def return_inventory_assignment(
                     "returned_by": current_user.user_id,
                 }
             },
+            session=session,
+        )
+        await queue_notifications(
+            "Inventory Returned", f"A return of {item['name']} was recorded.",
+            manager_audience("inventory", member_id=assignment["user_id"]),
             session=session,
         )
         return {"message": "Inventory returned successfully"}
@@ -7922,6 +8333,9 @@ async def create_position_tag(
 
     await db.position_tags.insert_one(tag.model_dump())
 
+    await notify_after_commit(
+        "Position Added", f"The {tag.name} position was created.", manager_audience("members")
+    )
     return {
         "message": "Position created successfully",
         "tag": tag.model_dump(),
@@ -7975,6 +8389,12 @@ async def update_position_tag(
         {"_id": 0},
     )
 
+    if any(existing.get(k) != v for k, v in update_data.items() if k != "updated_at"):
+        audience = manager_audience("members")
+        audience["$or"].append({"tag": existing["value"]})
+        await notify_after_commit(
+            "Position Updated", f"The {updated['name']} position was updated.", audience
+        )
     return {
         "message": "Position updated successfully",
         "tag": updated,
@@ -8010,6 +8430,9 @@ async def delete_position_tag(
 
     await db.position_tags.delete_one({"tag_id": tag_id})
 
+    await notify_after_commit(
+        "Position Removed", f"The {tag['name']} position was removed.", manager_audience("members")
+    )
     return {"message": "Position deleted successfully"}
 
 
@@ -8048,12 +8471,12 @@ async def update_user_permissions(
     if data.permissions.uniforms:
         granted_permissions.append("Uniforms")
     permission_text = ", ".join(granted_permissions)
-    notification = NotificationRecord(
-        user_id=data.user_id,
-        title="Permission Updated",
-        message=f"You were granted access to: {permission_text}",
-    )
-    await db.notifications.insert_one(notification.dict())
+    if user.get("permissions", {}) != data.permissions.model_dump():
+        await notify_after_commit(
+            "Permission Updated",
+            f"Your current permissions: {permission_text or 'No administrative permissions'}.",
+            {"user_id": data.user_id},
+        )
     return {"message": "Permissions updated successfully"}
 
 
@@ -8099,7 +8522,10 @@ async def assign_tag(
         message=f"You have been assigned position: {tag['name']}",
     )
 
-    await db.notifications.insert_one(notification.model_dump())
+    if user.get("tag") != tag["value"]:
+        await notify_after_commit(
+            notification.title, notification.message, {"user_id": tag_data.user_id}
+        )
 
     return {
         "message": "Position assigned successfully",
@@ -8112,15 +8538,20 @@ async def assign_badge(
     badge_data: AssignBadgeRequest, admin: User = Depends(require_admin)
 ):
     """Assign badge to user"""
-    await db.users.update_one(
+    result = await db.users.update_one(
         {"user_id": badge_data.user_id}, {"$set": {"badge": badge_data.badge}}
     )
+    if not result.matched_count:
+        raise HTTPException(404, "User not found")
     notification = NotificationRecord(
         user_id=badge_data.user_id,
         title="Badge Awarded",
         message=f"You have received {badge_data.badge} badge",
     )
-    await db.notifications.insert_one(notification.dict())
+    if result.modified_count:
+        await notify_after_commit(
+            notification.title, notification.message, {"user_id": badge_data.user_id}
+        )
     return {"message": "Badge assigned successfully"}
 
 
@@ -8150,7 +8581,10 @@ async def remove_user_tag(
         message="Your band position has been removed.",
     )
 
-    await db.notifications.insert_one(notification.model_dump())
+    if user.get("tag") is not None:
+        await notify_after_commit(
+            notification.title, notification.message, {"user_id": user_id}
+        )
 
     return {"message": "Position removed successfully"}
 
@@ -8163,8 +8597,10 @@ async def delete_user(user_id: str, admin: User = Depends(require_admin)):
         raise HTTPException(status_code=400, detail="Cannot delete your own account")
     member = await db.users.find_one(
         {"user_id": user_id},
-        {"_id": 0, "name": 1, "its_no": 1},
+        {"_id": 0, "name": 1, "its_no": 1, "role": 1},
     )
+    if member and member.get("role") == "admin":
+        raise HTTPException(403, "Administrator accounts cannot be deleted here")
 
     if member:
         await db.fees.update_many(
@@ -8185,6 +8621,10 @@ async def delete_user(user_id: str, admin: User = Depends(require_admin)):
     # Preserve historical financial records
     # even when a member account is deleted.
     await db.member_uniforms.delete_many({"user_id": user_id})
+    await notify_after_commit(
+        "Member Account Removed", "A member account was removed.",
+        manager_audience("members"),
+    )
     return {"message": "User deleted successfully"}
 
 
@@ -8192,13 +8632,34 @@ async def delete_user(user_id: str, admin: User = Depends(require_admin)):
 async def get_user_profile(
     user_id: str, current_user: User = Depends(get_current_user)
 ):
-    """Get detailed user profile"""
-    can_view_private = current_user.role == "admin"
+    """Get an authenticated directory profile with field-level access control."""
+    is_admin = current_user.role == "admin"
+    is_self = current_user.user_id == user_id
+    can_view_its = is_admin or is_self or current_user.permissions.members
+    can_view_fees = is_admin or is_self or current_user.permissions.fees
+    # Explicit rollout switch: do not start sharing existing contact details
+    # with every member until the organization has notified members/guardians.
+    share_contacts = os.getenv(
+        "MEMBER_DIRECTORY_SHARE_CONTACTS", "false"
+    ).strip().lower() == "true"
     user_doc = await db.users.find_one(
-        {"user_id": user_id}, {"_id": 0, "password_hash": 0}
+        {"user_id": user_id},
+        {
+            "_id": 0, "user_id": 1, "name": 1, "role": 1, "picture": 1,
+            "instrument": 1, "joining_year": 1, "badge": 1, "tag": 1,
+            "age": 1, "birth_date": 1, "its_no": 1, "phone": 1,
+            "email_id": 1, "parent_contact": 1, "full_address": 1,
+            "permissions": 1,
+        },
     )
     if not user_doc:
         raise HTTPException(status_code=404, detail="User not found")
+    # The organization administrator is not a directory member.
+    if user_doc.get("role") == "admin" and not (is_admin or is_self):
+        can_view_its = False
+    can_view_contacts = is_admin or is_self or (
+        share_contacts and user_doc.get("role") == "member"
+    )
     # ATTENDANCE
     practice_attendance = await db.attendance.find(
         {"user_id": user_id, "attendance_type": "practice"}, {"_id": 0}
@@ -8212,18 +8673,15 @@ async def get_user_profile(
     # FEES
     fees = []
 
-    if (
-        current_user.role == "admin"
-        or current_user.user_id == user_id
-        or current_user.permissions.fees
-    ):
+    if can_view_fees:
         fees = await db.fees.find(
             {
                 "user_id": user_id,
                 "is_deleted": {"$ne": True},
             },
-            {"_id": 0, "audit_history": 0},
-        ).to_list(1000)
+            {"_id": 0, "fee_id": 1, "month": 1, "amount": 1,
+             "status": 1, "paid_date": 1},
+        ).sort("month", -1).to_list(None)
     # UNIFORMS
     uniforms = []
     # STATS
@@ -8250,18 +8708,20 @@ async def get_user_profile(
         "instrument": user_doc.get("instrument"),
         "joining_year": user_doc.get("joining_year"),
         "badge": user_doc.get("badge"),
-        "birth_date": user_doc.get("birth_date"),
-        "age": user_doc.get("age"),
         "tag": user_doc.get("tag"),
+        "permissions": UserPermissions(**(user_doc.get("permissions") or {})).model_dump(),
     }
-    if can_view_private:
+    if can_view_its:
+        public_user["its_no"] = user_doc.get("its_no")
+    if can_view_contacts:
         public_user.update(
             {
-                "its_no": user_doc.get("its_no"),
                 "phone": user_doc.get("phone"),
                 "email_id": user_doc.get("email_id"),
                 "parent_contact": user_doc.get("parent_contact"),
-                "permissions": user_doc.get("permissions"),
+                "full_address": user_doc.get("full_address"),
+                "age": user_doc.get("age"),
+                "birth_date": user_doc.get("birth_date"),
             }
         )
     return {
@@ -8287,9 +8747,12 @@ async def get_user_profile(
             "records": fees,
             "total_due": total_due,
             "total_paid": total_paid,
-        },
+        } if can_view_fees else None,
         "uniforms": uniforms,
-        "can_view_private": can_view_private,
+        "can_view_private": is_admin,
+        "can_view_its": can_view_its,
+        "can_view_contacts": can_view_contacts,
+        "can_view_fees": can_view_fees,
     }
 
 
@@ -8314,6 +8777,10 @@ async def admin_reset_password(
     )
     # Invalidate all sessions for this user
     await db.user_sessions.delete_many({"user_id": reset_data.user_id})
+    await notify_after_commit(
+        "Account Security Updated", "Your password was reset successfully.",
+        {"user_id": reset_data.user_id}, push=False,
+    )
     return {"message": "Password reset successfully"}
 
 
@@ -8349,7 +8816,11 @@ async def create_admin():
         ]
     )
     await db.notifications.create_index([("user_id", 1)])
+    await db.notifications.create_index([("push_status", 1), ("created_at", 1)])
     await db.notifications.create_index([("created_at", -1)])
+    await db.notifications.create_index("announcement_id", sparse=True)
+    await ensure_announcement_indexes(db)
+    await db.achievement_bonuses.create_index([("user_id", 1), ("date", -1), ("revoked", 1)])
     await db.uniform_catalog.create_index("catalog_id", unique=True)
     await db.uniform_inventory.create_index("inventory_id", unique=True)
     await db.uniform_inventory.create_index(
@@ -8399,9 +8870,18 @@ async def create_admin():
         await db.users.insert_one(admin_user)
         logger.info(f"Admin user created: {admin_username}")
         """Create admin user if not exists"""
+    if push_notifications_enabled():
+        app.state.notification_worker = asyncio.create_task(notification_worker())
+    if birthday_notifications_enabled():
+        app.state.birthday_worker = asyncio.create_task(birthday_worker(db, client, queue_notifications))
 
 
 # Include the router in the main app
+api_router.include_router(create_announcements_router(
+    db, client, get_current_user, require_admin, queue_notifications
+))
+api_router.include_router(create_learning_router(get_current_user))
+api_router.include_router(create_achievement_router(db, client, get_current_user, require_admin, queue_notifications))
 app.include_router(api_router)
 app.add_middleware(
     CORSMiddleware,
@@ -8423,6 +8903,14 @@ app.add_middleware(
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
+    for worker_name in ("birthday_worker", "notification_worker"):
+        worker = getattr(app.state, worker_name, None)
+        if worker is not None:
+            worker.cancel()
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass
     client.close()
 
 

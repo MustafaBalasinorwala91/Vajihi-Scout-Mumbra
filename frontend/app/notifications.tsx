@@ -10,8 +10,9 @@ import { useAuth } from '../contexts/AuthContext';
 import { wp, hp } from '../utils/responsive';
 import { rf } from '../utils/fonts';
 import api from '../services/api';
+import { announcementHref, isAnnouncementId } from '../services/announcements';
 
-type Notification = { notification_id: string; title: string; message: string; created_at: string };
+type Notification = { notification_id: string; title: string; message: string; created_at: string; announcement_id?: string | null };
 function isNotification(value: unknown): value is Notification {
     if (!value || typeof value !== 'object') return false;
     const n = value as Partial<Notification>;
@@ -79,10 +80,16 @@ export default function NotificationsScreen() {
                     contentContainerStyle={{ paddingTop: 20, paddingBottom: 40 + insets.bottom }}
                     ListHeaderComponent={error || readError ? <TouchableOpacity accessibilityRole="button" onPress={() => void load(true)} style={[styles.card, { backgroundColor: theme.warningBackground }]}><Text style={{ color: theme.warning, flex: 1 }}>{error || 'Notifications loaded, but read status could not be confirmed.'} Tap to retry.</Text></TouchableOpacity> : null}
                     ListEmptyComponent={!error ? <View style={styles.emptyWrapper}><Ionicons name="notifications-off-outline" size={70} color={theme.subtitle} /><Text style={styles.emptyTitle}>No Notifications Yet</Text><Text style={styles.emptySubtext}>Organization updates will appear here</Text></View> : null}
-                    renderItem={({ item }) => <View style={styles.card}>
-                        <View style={styles.iconContainer}><Text style={styles.icon}>{item.title.includes('Attendance') ? '📅' : item.title.includes('Fee') ? '💰' : item.title.includes('Permission') ? '🛡' : item.title.includes('Profile') ? '👤' : '🔔'}</Text></View>
-                        <View style={styles.content}><Text style={styles.cardTitle}>{item.title}</Text><Text style={styles.message}>{item.message}</Text><Text style={styles.timeText}>{dateLabel(item.created_at)}</Text></View>
-                    </View>}
+                    renderItem={({ item }) => <TouchableOpacity style={styles.card}
+                        activeOpacity={0.8}
+                        disabled={!isAnnouncementId(item.announcement_id)}
+                        accessibilityRole={isAnnouncementId(item.announcement_id) ? 'button' : undefined}
+                        onPress={() => { if (isAnnouncementId(item.announcement_id)) router.push(announcementHref(item.announcement_id)); }}>
+                        <View style={styles.iconContainer}><Text style={styles.icon}>{isAnnouncementId(item.announcement_id) ? '📢' : item.title.includes('Attendance') ? '📅' : item.title.includes('Fee') ? '💰' : item.title.includes('Permission') ? '🛡' : item.title.includes('Profile') ? '👤' : '🔔'}</Text></View>
+                        <View style={styles.content}><Text style={styles.cardTitle}>{item.title}</Text><Text style={styles.message}>{item.message}</Text><Text style={styles.timeText}>{dateLabel(item.created_at)}</Text>
+                            {isAnnouncementId(item.announcement_id) && <Text style={{ color: theme.accent, fontWeight: '700', marginTop: 8 }}>Open announcement ›</Text>}
+                        </View>
+                    </TouchableOpacity>}
                 />
             )}
         </View>

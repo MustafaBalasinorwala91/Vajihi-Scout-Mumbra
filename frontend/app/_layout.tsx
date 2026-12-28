@@ -1,22 +1,31 @@
-import React, { useMemo, useEffect } from 'react';
+import React, { useMemo, useEffect, useRef } from 'react';
 import {
   View,
   ActivityIndicator,
   Appearance,
   Platform,
 } from 'react-native';
-import { Stack } from 'expo-router';
+import {
+  Stack,
+  useRouter,
+  useRootNavigationState,
+} from 'expo-router';
+import Constants, { ExecutionEnvironment } from 'expo-constants';
 import { StatusBar } from 'expo-status-bar';
 import { DarkTheme, DefaultTheme, ThemeProvider as NavigationThemeProvider } from '@react-navigation/native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { ThemeProvider, useTheme } from '@/contexts/ThemeContext';
 import { AuthProvider, useAuth } from '@/contexts/AuthContext';
+import { announcementHref, isAnnouncementId } from '../services/announcements';
 
 import { useStartupSound } from '@/hooks/useStartupSound';
 
 function RootNavigator() {
   useStartupSound();
+  const router = useRouter();
+  const rootNavigationState = useRootNavigationState();
+  const handledNotification = useRef<string | null>(null);
   const { darkMode, theme, loadingTheme } = useTheme();
   useEffect(() => {
     if (loadingTheme || Platform.OS === 'web') return;
@@ -28,6 +37,91 @@ function RootNavigator() {
   const { loading, isAuthenticated, user, hasPermission } = useAuth();
   const signedIn = !loading && isAuthenticated;
   const needsProfile = signedIn && user?.profile_complete !== true;
+  useEffect(() => {
+    if (
+      Platform.OS === 'web' ||
+      Constants.executionEnvironment ===
+      ExecutionEnvironment.StoreClient ||
+      loadingTheme ||
+      !signedIn ||
+      needsProfile ||
+      !rootNavigationState?.key
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    let subscription: { remove: () => void } | undefined;
+
+    void (async () => {
+      try {
+        const Notifications = await import('expo-notifications');
+
+        if (cancelled) return;
+
+        const handleResponse = (
+          response: import('expo-notifications').NotificationResponse | null
+        ) => {
+          if (!response || cancelled) return;
+
+          if (
+            response.actionIdentifier !==
+            Notifications.DEFAULT_ACTION_IDENTIFIER
+          ) {
+            return;
+          }
+
+          const request = response.notification.request;
+
+          const data = request.content.data;
+          const announcementId = data?.screen === 'announcement' && isAnnouncementId(data?.announcement_id)
+            ? data.announcement_id : null;
+          if (!announcementId && data?.screen !== 'notifications') {
+            return;
+          }
+
+          if (
+            handledNotification.current === request.identifier
+          ) {
+            return;
+          }
+
+          handledNotification.current = request.identifier;
+
+          router.navigate(announcementId ? announcementHref(announcementId) : '/notifications');
+
+          void Notifications
+            .clearLastNotificationResponseAsync()
+            .catch(() => { });
+        };
+
+        subscription =
+          Notifications.addNotificationResponseReceivedListener(
+            handleResponse
+          );
+
+        const lastResponse =
+          await Notifications.getLastNotificationResponseAsync();
+
+        handleResponse(lastResponse);
+      } catch {
+        if (__DEV__) {
+          console.warn('Notification navigation unavailable.');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      subscription?.remove();
+    };
+  }, [
+    router,
+    rootNavigationState?.key,
+    signedIn,
+    needsProfile,
+    loadingTheme,
+  ]);
   const navigationTheme = useMemo(() => {
     const base = darkMode ? DarkTheme : DefaultTheme;
     return { ...base, colors: { ...base.colors, primary: theme.accent, background: theme.background, card: theme.card, text: theme.title, border: theme.border, notification: theme.danger } };
@@ -54,6 +148,8 @@ function RootNavigator() {
           <Stack.Screen name="(tabs)" />
           <Stack.Screen name="settings" />
           <Stack.Screen name="notifications" />
+          <Stack.Screen name="announcements" />
+          <Stack.Screen name="announcement-details" />
           <Stack.Screen name="about-band" />
           <Stack.Screen name="abouts/history" />
           <Stack.Screen name="abouts/instruments" />
@@ -74,9 +170,12 @@ function RootNavigator() {
           <Stack.Protected guard={hasPermission('attendance')}>
             <Stack.Screen name="attendance-members" />
           </Stack.Protected>
+          <Stack.Screen name="achievements" />
+          <Stack.Screen name="learning-centre" />
+          <Stack.Screen name="members-directory" />
+          <Stack.Screen name="member-profile" />
           <Stack.Protected guard={hasPermission('members')}>
             <Stack.Screen name="manage-members" />
-            <Stack.Screen name="member-profile" />
           </Stack.Protected>
           <Stack.Protected guard={hasPermission('inventory')}>
             <Stack.Screen name="inventory/add-item" />
@@ -91,6 +190,7 @@ function RootNavigator() {
           </Stack.Protected>
           <Stack.Protected guard={user?.role === 'admin'}>
             <Stack.Screen name="assign-tags" />
+            <Stack.Screen name="manage-announcement" />
           </Stack.Protected>
           <Stack.Protected guard={hasPermission('fees') || user?.role === 'admin'}>
             <Stack.Screen name="admin" />

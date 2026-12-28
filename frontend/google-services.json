@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "312630858581",
+    "project_id": "vajihiscoutmumbranotifications",
+    "storage_bucket": "vajihiscoutmumbranotifications.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:312630858581:android:1afdde1096f742315495dc",
+        "android_client_info": {
+          "package_name": "com.vajihi.scoutmumbra"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAgdB2PLYomPIviAahE1eJXWhYn-XcHrj8"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

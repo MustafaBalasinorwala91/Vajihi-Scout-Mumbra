@@ -3,6 +3,7 @@ import { useIsFocused } from '@react-navigation/native';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import BadgeCard from '../../components/BadgeCard';
 import FavouriteItem from '../../components/FavouriteItem';
+import AchievementCard from '../../components/AchievementCard';
 import { rf } from '../../utils/fonts';
 import {
   View,
@@ -38,6 +39,8 @@ const InfoField = ({
   editing,
   saving,
   readOnly = false,
+  multiline = false,
+  maxLength,
   formData,
   setFormData,
 }: any) => {
@@ -58,6 +61,7 @@ const InfoField = ({
           <TextInput
             style={[
               styles.input,
+              multiline && { minHeight: 110, textAlignVertical: 'top' },
               {
                 backgroundColor: theme.input,
                 borderColor: theme.inputBorder,
@@ -67,6 +71,9 @@ const InfoField = ({
             value={value}
             editable={!saving}
             keyboardType={keyboard}
+            multiline={multiline}
+            maxLength={maxLength}
+            accessibilityLabel={label}
             placeholder={placeholder}
             placeholderTextColor={theme.placeholder}
             onChangeText={(text) => {
@@ -114,7 +121,7 @@ const InfoField = ({
               styles.infoValue,
               { color: theme.title },
             ]}
-            numberOfLines={1}>{value || 'Not provided'}</Text>
+            numberOfLines={multiline ? undefined : 1}>{value || 'Not provided'}</Text>
         )}
       </View>
     </View>
@@ -162,6 +169,7 @@ export default function ProfileScreen() {
     age: user?.age || '',
     birth_date: user?.birth_date || '',
     parent_contact: user?.parent_contact || '',
+    full_address: user?.full_address || '',
     instrument: user?.instrument || '',
     joining_year: user?.joining_year || '',
   });
@@ -179,6 +187,7 @@ export default function ProfileScreen() {
       age: user?.age || '',
       birth_date: user?.birth_date || '',
       parent_contact: user?.parent_contact || '',
+      full_address: user?.full_address || '',
       instrument: user?.instrument || '',
       joining_year: user?.joining_year || '',
     });
@@ -228,6 +237,7 @@ export default function ProfileScreen() {
       age: formData.age.trim(),
       birth_date: formData.birth_date.trim(),
       parent_contact: formData.parent_contact.trim(),
+      full_address: formData.full_address.trim(),
       instrument: formData.instrument.trim(),
       joining_year: formData.joining_year.trim(),
     };
@@ -247,6 +257,10 @@ export default function ProfileScreen() {
       if (!match || !date || !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== `${match[3]}-${match[2]}-${match[1]}` || date.toISOString().slice(0, 10) > localToday) return fail('Enter a valid birth date (DD/MM/YYYY).');
     }
     if ((!admin || data.parent_contact) && !/^\d{10}$/.test(data.parent_contact)) return fail('Parent contact must be exactly 10 digits.');
+    if (!admin || data.full_address) {
+      if (data.full_address.length < 12 || data.full_address.length > 500) return fail('Enter your full residential address (12–500 characters).');
+      if (!/(?:^|[^0-9])[1-9][0-9]{5}(?:[^0-9]|$)/.test(data.full_address)) return fail('Include a valid six-digit Indian PIN code in your address.');
+    }
     if ((!admin || data.instrument) && (!data.instrument || data.instrument.length > 100)) return fail('Enter your instrument.');
     if ((!admin || data.joining_year) && (!/^\d{4}$/.test(data.joining_year) || Number(data.joining_year) < 1900 || Number(data.joining_year) > new Date().getFullYear())) return fail('Enter a valid four-digit joining year.');
 
@@ -546,6 +560,7 @@ export default function ProfileScreen() {
         </LinearGradient>
 
         <View style={styles.mainContent}>
+          {!editing && !completionRequired && user?.role === "member" && <AchievementCard memberId={user.user_id} />}
           <View
             style={[
               styles.card,
@@ -567,6 +582,12 @@ export default function ProfileScreen() {
                 </TouchableOpacity>
               )}
             </View>
+
+            {!isAdmin && (
+              <Text style={{ color: theme.subtitle, marginBottom: 16, lineHeight: 20 }}>
+                Your profile and attendance summary are visible to signed-in Scout members. When contact sharing is enabled, your address, phone, email, parent contact and birth date are also visible. ITS numbers and fees remain permission-restricted.
+              </Text>
+            )}
 
             {completionRequired && (
               <Text style={{ color: theme.subtitle, marginBottom: 16, lineHeight: 20 }}>
@@ -625,6 +646,20 @@ export default function ProfileScreen() {
               keyName="phone"
               keyboard="phone-pad"
               placeholder="Enter Phone"
+            />
+
+            <InfoField
+              editing={editing}
+              saving={loading}
+              formData={formData}
+              setFormData={setFormData}
+              icon="location-outline"
+              label={editing && !isAdmin ? 'Full Address *' : 'Full Address'}
+              value={formData.full_address}
+              keyName="full_address"
+              multiline
+              maxLength={500}
+              placeholder="Building name, flat / floor no., area, city, PIN code"
             />
 
             <InfoField
@@ -872,6 +907,7 @@ export default function ProfileScreen() {
                       age: user?.age || '',
                       birth_date: user?.birth_date || '',
                       parent_contact: user?.parent_contact || '',
+                      full_address: user?.full_address || '',
                       instrument: user?.instrument || '',
                       joining_year: user?.joining_year || '',
                     });

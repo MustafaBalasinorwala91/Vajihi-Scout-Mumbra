@@ -6,6 +6,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import api from '../../services/api';
 import HeaderSection from '../../components/home/HeaderSection';
 import WelcomeCard from '../../components/home/WelcomeCard';
+import AnnouncementsSection from '../../components/home/AnnouncementsSection';
 import SummaryCard from '../../components/home/SummaryCard';
 import QuickActionCard from '../../components/home/QuickActionCard';
 import { rf } from '../../utils/fonts';
@@ -45,6 +46,7 @@ export default function HomeScreen() {
   const fees = hasPermission('fees');
   const [stats, setStats] = useState<Stats>(empty);
   const [busy, setBusy] = useState(false);
+  const [announcementRefresh, setAnnouncementRefresh] = useState(0);
   const [failed, setFailed] = useState(false);
   const request = useRef<AbortController | null>(null);
   const year = Number(new Intl.DateTimeFormat('en-IN', { year: 'numeric', timeZone: 'Asia/Kolkata' }).format(new Date()));
@@ -103,11 +105,21 @@ export default function HomeScreen() {
     { title: fees ? 'Manage Fees' : 'My Fees', description: fees ? 'Collect & track member fees' : 'View your fee records', icon: 'cash', colors: ['#6A3DFF', '#2B145A'], route: '/(tabs)/fees' },
     { title: hasPermission('inventory') || hasPermission('uniforms') ? 'Manage Inventory' : 'Inventory', description: 'View uniforms and inventory items', icon: 'construct', colors: ['#5B3DF5', '#32106E'], route: '/(tabs)/inventory' },
     { title: 'Manage Members', description: 'Add, update & manage members', icon: 'people', colors: ['#6A3DFF', '#2B145A'], route: '/manage-members', show: hasPermission('members') },
+    { title: 'Members', description: 'View Scout member profiles', icon: 'people', colors: ['#6A3DFF', '#2B145A'], route: '/members-directory' as Href, show: !hasPermission('members') },
+    {
+      title: 'Scout Achievements',
+      description: 'Achievement points & member rankings',
+      icon: 'trophy',
+      colors: ['#8E2BFF', '#2B145A'],
+      route: '/achievements' as Href,
+    },
+    { title: 'Band Learning Centre', description: 'Notes, marches & practice videos', icon: 'musical-notes', colors: ['#8E2BFF', '#2B145A'], route: '/learning-centre' as Href },
     { title: 'About Us', description: 'Learn more about Vajihi Scout Mumbra', icon: 'information-circle', colors: ['#8E2BFF', '#2B145A'], route: '/about-band' },
     { title: 'Assign Positions', description: 'Assign & manage member positions', icon: 'ribbon', colors: ['#8E2BFF', '#2B145A'], route: '/assign-tags', show: user?.role === 'admin' },
   ];
-  return <SafeAreaView edges={['top']} style={{ flex: 1, backgroundColor: '#2B145A' }}>{isFocused && <StatusBar style="light" />}<View style={{ flex: 1, backgroundColor: theme.background }}><ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 24 }} refreshControl={<RefreshControl refreshing={busy} onRefresh={() => { void load(); }} colors={[theme.accent]} tintColor={theme.accent} />}>
+  return <SafeAreaView edges={['top']} style={{ flex: 1, backgroundColor: '#2B145A' }}>{isFocused && <StatusBar style="light" />}<View style={{ flex: 1, backgroundColor: theme.background }}><ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 24 }} refreshControl={<RefreshControl refreshing={busy} onRefresh={() => { setAnnouncementRefresh(value => value + 1); void load(); }} colors={[theme.accent]} tintColor={theme.accent} />}>
     <HeaderSection /><WelcomeCard />
+    <AnnouncementsSection refreshKey={announcementRefresh} />
     <View style={styles.section}><Text style={[styles.heading, { color: theme.section }]}>Overview</Text>
       {failed && <Pressable onPress={() => void load()} accessibilityRole="button"><Text style={{ color: theme.danger, marginBottom: 12 }}>Some data could not load. Tap to retry.</Text></Pressable>}
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.summaryRow}>

@@ -1,6 +1,6 @@
 import React, { createContext, useState, useContext, useEffect, useCallback, useRef, ReactNode } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-
+import { registerForPushNotifications } from '../services/notificationService';
 interface User {
   user_id: string;
   username: string;
@@ -15,6 +15,7 @@ interface User {
   age?: string;
   birth_date?: string;
   parent_contact?: string;
+  full_address?: string | null;
   instrument?: string;
   joining_year?: string;
   profile_complete?: boolean;
@@ -58,6 +59,47 @@ async function authRequest(path: string, token: string, method = 'GET') {
     const data: unknown = path === 'me' && response.ok ? await response.json() : null;
     return { status: response.status, ok: response.ok, data };
   } finally { clearTimeout(timer); }
+}
+async function registerPushTokenForSession(
+  sessionToken: string,
+  expoToken: string
+) {
+  const base = process.env.EXPO_PUBLIC_BACKEND_URL
+    ?.trim()
+    .replace(/\/+$/, '')
+    .replace(/\/api$/, '');
+
+  if (!base || !/^https?:\/\//i.test(base)) return;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const response = await fetch(
+      `${base}/api/notifications/register-token`,
+      {
+        method: 'POST',
+        credentials: 'omit',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({
+          expo_push_token: expoToken,
+        }),
+        signal: controller.signal,
+      }
+    );
+
+    if (!response.ok && __DEV__) {
+      console.warn(
+        'Push token registration failed:',
+        response.status
+      );
+    }
+  } finally {
+    clearTimeout(timer);
+  }
 }
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUserState] = useState<User | null>(null);
@@ -137,6 +179,53 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return user.role === 'admin' || user.permissions?.[permission] === true;
   }, [isAuthenticated, user]);
   useEffect(() => { void checkAuth(); }, [checkAuth]);
+  const userId = user?.user_id;
+
+  useEffect(() => {
+    if (loading || !isAuthenticated || !userId) return;
+
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        const expectedSession = await AsyncStorage.getItem(
+          'session_token'
+        );
+
+        if (!expectedSession || cancelled) return;
+
+        const expoToken = await registerForPushNotifications();
+
+        if (!expoToken || cancelled) return;
+
+        await enqueue(async () => {
+          const currentSession = await AsyncStorage.getItem(
+            'session_token'
+          );
+
+          if (
+            cancelled ||
+            currentSession !== expectedSession
+          ) {
+            return;
+          }
+
+          await registerPushTokenForSession(
+            expectedSession,
+            expoToken
+          );
+        });
+      } catch {
+        if (__DEV__) {
+          console.warn('Push registration unavailable.');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loading, isAuthenticated, userId, enqueue]);
   return <AuthContext.Provider value={{ user, loading, isAuthenticated, setUser, saveUser, syncProfile, logout, checkAuth, hasPermission }}>{children}</AuthContext.Provider>;
 }
 export function useAuth() {

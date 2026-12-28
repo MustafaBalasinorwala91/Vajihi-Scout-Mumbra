@@ -24,7 +24,7 @@ export default function WelcomeCard() {
     </LinearGradient>);
 }
 const styles = StyleSheet.create({
-    card: { marginHorizontal: wp('4%'), marginTop: -hp('3%'), borderRadius: wp('8%'), padding: wp('4%'), minHeight: hp('22%'), flexDirection: 'row', alignItems: 'center', position: 'relative', overflow: 'hidden', borderWidth: 1, shadowColor: '#000', shadowOffset: { width: 0, height: 5 }, shadowOpacity: 0.1, shadowRadius: 8 },
+    card: { marginHorizontal: wp('3%'), marginTop: -hp('2%'), borderRadius: wp('7%'), padding: wp('3%'), minHeight: hp('22%'), flexDirection: 'row', alignItems: 'center', position: 'relative', overflow: 'hidden', borderWidth: 1, shadowColor: '#000', shadowOffset: { width: 0, height: 5 }, shadowOpacity: 0.1, shadowRadius: 8 },
     image: { position: 'absolute', right: 0, top: 0, width: wp('100%'), height: '120%' },
     left: { flex: 1, zIndex: 2 },
     greeting: { fontSize: rf(20), fontWeight: '700' },

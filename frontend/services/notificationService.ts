@@ -9,6 +9,14 @@ export async function registerForPushNotifications(): Promise<string | null> {
 
     try {
         const Notifications = await import('expo-notifications');
+        Notifications.setNotificationHandler({
+            handleNotification: async () => ({
+                shouldShowBanner: true,
+                shouldShowList: true,
+                shouldPlaySound: true,
+                shouldSetBadge: false,
+            }),
+        });
 
         if (Platform.OS === 'android') {
             await Notifications.setNotificationChannelAsync('default', {

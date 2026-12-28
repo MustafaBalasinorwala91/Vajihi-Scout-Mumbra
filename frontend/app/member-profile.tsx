@@ -15,15 +15,15 @@ import {
     TouchableOpacity,
     Image,
     ActivityIndicator,
-    Alert,
 } from 'react-native';
 
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 import BadgeCard from '../components/BadgeCard';
 import FavouriteItem from '../components/FavouriteItem';
+import AchievementCard from '../components/AchievementCard';
 
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter, type Href } from 'expo-router';
 
 
 
@@ -38,17 +38,30 @@ export default function MemberProfileScreen() {
     const [member, setMember] = useState<any>(null);
     const [positionTags, setPositionTags] = useState<any[]>([]);
     const [attendance, setAttendance] = useState<any>(null);
-    const [canViewPrivate, setCanViewPrivate] = useState(false);
+    const [canViewIts, setCanViewIts] = useState(false);
+    const [canViewContacts, setCanViewContacts] = useState(false);
+    const [canViewFees, setCanViewFees] = useState(false);
+    const [memberFees, setMemberFees] = useState<{
+        records: { fee_id: string; month: string; amount: number; status: string; paid_date?: string | null }[];
+        total_due: number;
+        total_paid: number;
+    } | null>(null);
+    const [feeLimit, setFeeLimit] = useState(12);
     const [loading, setLoading] = useState(true);
     const { user: currentUser } = useAuth();
 
     const [error, setError] = useState('');
     const [retry, setRetry] = useState(0);
     const deleting = useRef(false);
+    const [confirmDelete, setConfirmDelete] = useState(false);
+    const [deleteBusy, setDeleteBusy] = useState(false);
+    const [deleteError, setDeleteError] = useState('');
+    const goBack = () => router.canGoBack() ? router.back() : router.replace('/members-directory' as Href);
     useEffect(() => {
         if (!focused) return;
         const controller = new AbortController();
-        setLoading(true); setMember(null); setAttendance(null); setCanViewPrivate(false); setError('');
+        setLoading(true); setMember(null); setAttendance(null); setCanViewIts(false); setCanViewContacts(false);
+        setCanViewFees(false); setMemberFees(null); setFeeLimit(12); setError(''); setConfirmDelete(false); setDeleteError('');
         const load = async () => {
             try {
                 if (!currentUser?.user_id || typeof user_id !== 'string' || !user_id) throw new Error('Invalid member');
@@ -59,13 +72,19 @@ export default function MemberProfileScreen() {
                 if (controller.signal.aborted) return;
                 if (profile.data?.user?.user_id !== user_id) throw new Error('Invalid profile');
                 setMember(profile.data.user); setAttendance(profile.data.attendance);
-                setCanViewPrivate(currentUser.role === 'admin' && profile.data.can_view_private === true);
+                // Backend flags are based on the authenticated user's current permissions.
+                setCanViewIts(profile.data.can_view_its === true);
+                setCanViewContacts(profile.data.can_view_contacts === true);
+                setCanViewFees(profile.data.can_view_fees === true);
+                if (profile.data.can_view_fees === true && Array.isArray(profile.data.fees?.records)) {
+                    setMemberFees(profile.data.fees);
+                }
                 setPositionTags(Array.isArray(tags.data) ? tags.data : []);
             } catch { if (!controller.signal.aborted) setError('Unable to load member profile.'); }
             finally { if (!controller.signal.aborted) setLoading(false); }
         };
         void load(); return () => controller.abort();
-    }, [focused, user_id, currentUser?.user_id, currentUser?.role, retry]);
+    }, [focused, user_id, currentUser?.user_id, currentUser?.role, currentUser?.permissions?.members, currentUser?.permissions?.fees, retry]);
     const getPosition = (tag?: string) => {
         if (!tag) return null;
 
@@ -75,17 +94,17 @@ export default function MemberProfileScreen() {
     };
     const handleDeleteMember = async () => {
         if (currentUser?.role !== 'admin' || !member?.user_id || member.role === 'admin' || member.user_id === currentUser.user_id || deleting.current) return;
-        Alert.alert('Delete Member', 'This permanently removes the account, attendance and member uniform records. Historical fees are retained.', [
-            { text: 'Cancel', style: 'cancel' }, {
-                text: 'Delete', style: 'destructive', onPress: async () => {
-                    if (deleting.current) return;
-                    deleting.current = true;
-                    try { await api.delete(`/admin/delete-user/${encodeURIComponent(member.user_id)}`); Alert.alert('Success', 'Member deleted successfully'); if (router.canGoBack()) router.back(); else router.replace('/manage-members'); }
-                    catch { Alert.alert('Error', 'Deletion could not be confirmed. Refresh before retrying.'); setRetry(v => v + 1); }
-                    finally { deleting.current = false; }
-                }
-            }
-        ]);
+        deleting.current = true;
+        setDeleteBusy(true); setDeleteError('');
+        try {
+            await api.delete(`/admin/delete-user/${encodeURIComponent(member.user_id)}`);
+            if (router.canGoBack()) router.back(); else router.replace('/manage-members');
+        } catch {
+            setDeleteError('Deletion could not be confirmed. Return to the member list and refresh before retrying.');
+        } finally {
+            deleting.current = false;
+            setConfirmDelete(false); setDeleteBusy(false);
+        }
     };
 
     const profileImage = member?.picture || null;
@@ -192,7 +211,7 @@ export default function MemberProfileScreen() {
     }
 
     if (!member || error) return <View style={[styles.loaderContainer, { backgroundColor: theme.background }]}>
-        {focused && <StatusBar style={darkMode ? "light" : "dark"} />}<Text style={{ color: theme.title }}>{error || "Member unavailable"}</Text><TouchableOpacity onPress={() => setRetry(v => v + 1)}><Text style={{ color: theme.accent, padding: 16 }}>Retry</Text></TouchableOpacity><TouchableOpacity onPress={() => router.back()}><Text style={{ color: theme.accent }}>Back</Text></TouchableOpacity></View>;
+        {focused && <StatusBar style={darkMode ? "light" : "dark"} />}<Text style={{ color: theme.title }}>{error || "Member unavailable"}</Text><TouchableOpacity onPress={() => setRetry(v => v + 1)}><Text style={{ color: theme.accent, padding: 16 }}>Retry</Text></TouchableOpacity><TouchableOpacity onPress={goBack}><Text style={{ color: theme.accent }}>Back</Text></TouchableOpacity></View>;
     return (
         <View style={{ flex: 1, backgroundColor: theme.background }}>
             {focused && <StatusBar style="light" />}
@@ -210,7 +229,7 @@ export default function MemberProfileScreen() {
                 >
                     <TouchableOpacity
                         style={styles.backButton}
-                        onPress={() => router.back()}
+                        onPress={goBack}
                     >
                         <Ionicons
                             name="arrow-back"
@@ -339,19 +358,17 @@ export default function MemberProfileScreen() {
 
                 {/* PERSONAL INFO */}
                 <View style={styles.mainContent}>
+                    {member?.role === "member" && member?.user_id && <AchievementCard memberId={member.user_id} />}
                     <View style={styles.card}>
                         <Text style={styles.sectionTitle}>
                             Personal Information
                         </Text>
 
-                        {canViewPrivate && (
+                        {canViewIts && (
+                            <InfoField icon="card-outline" label="ITS Number" value={member?.its_no} />
+                        )}
+                        {canViewContacts && (
                             <>
-                                <InfoField
-                                    icon="card-outline"
-                                    label="ITS Number"
-                                    value={member?.its_no}
-                                />
-
                                 <InfoField
                                     icon="mail-outline"
                                     label="Email"
@@ -369,6 +386,12 @@ export default function MemberProfileScreen() {
                                     label="Parent Contact"
                                     value={member?.parent_contact}
                                 />
+
+                                <InfoField
+                                    icon="location-outline"
+                                    label="Full Address"
+                                    value={member?.full_address}
+                                />
                             </>
                         )}
 
@@ -378,17 +401,12 @@ export default function MemberProfileScreen() {
                             value={member?.name}
                         />
 
-                        <InfoField
-                            icon="calendar-outline"
-                            label="Age"
-                            value={member?.age}
-                        />
-
-                        <InfoField
-                            icon="gift-outline"
-                            label="Birth Date"
-                            value={member?.birth_date}
-                        />
+                        {canViewContacts && (
+                            <>
+                                <InfoField icon="calendar-outline" label="Age" value={member?.age} />
+                                <InfoField icon="gift-outline" label="Birth Date" value={member?.birth_date} />
+                            </>
+                        )}
 
                         <InfoField
                             icon="musical-notes-outline"
@@ -476,6 +494,38 @@ export default function MemberProfileScreen() {
                         </View>
 
                     </View>
+
+                    {canViewFees && memberFees && (
+                        <View style={styles.card}>
+                            <Text style={styles.sectionTitle}>Fee Records</Text>
+                            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12, marginBottom: 16 }}>
+                                <View style={{ flex: 1, minWidth: 110, padding: 12, borderRadius: 12, backgroundColor: theme.successBackground }}>
+                                    <Text style={{ color: theme.success, fontWeight: '700' }}>Paid</Text>
+                                    <Text style={{ color: theme.title, fontSize: 18, fontWeight: '800', marginTop: 5 }}>₹{Number(memberFees.total_paid || 0).toLocaleString('en-IN')}</Text>
+                                </View>
+                                <View style={{ flex: 1, minWidth: 110, padding: 12, borderRadius: 12, backgroundColor: theme.warningBackground }}>
+                                    <Text style={{ color: theme.warning, fontWeight: '700' }}>Due</Text>
+                                    <Text style={{ color: theme.title, fontSize: 18, fontWeight: '800', marginTop: 5 }}>₹{Number(memberFees.total_due || 0).toLocaleString('en-IN')}</Text>
+                                </View>
+                            </View>
+                            {memberFees.records.length === 0 ? (
+                                <Text style={{ color: theme.subtitle }}>No fee records.</Text>
+                            ) : memberFees.records.slice(0, feeLimit).map(fee => (
+                                <View key={fee.fee_id} style={{ borderTopWidth: 1, borderColor: theme.border, paddingVertical: 12 }}>
+                                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                                        <Text style={{ color: theme.title, fontWeight: '700', flex: 1 }}>{fee.month}</Text>
+                                        <Text style={{ color: theme.title, fontWeight: '700' }}>₹{Number(fee.amount).toLocaleString('en-IN')}</Text>
+                                    </View>
+                                    <Text style={{ color: fee.status === 'paid' ? theme.success : theme.warning, marginTop: 4 }}>{fee.status === 'paid' ? 'Paid' : fee.status === 'due' ? 'Due' : fee.status}{fee.paid_date ? ' · ' + fee.paid_date : ''}</Text>
+                                </View>
+                            ))}
+                            {memberFees.records.length > feeLimit && (
+                                <TouchableOpacity accessibilityRole="button" onPress={() => setFeeLimit(v => v + 12)} style={{ padding: 14, alignItems: 'center' }}>
+                                    <Text style={{ color: theme.accent, fontWeight: '700' }}>Show more fee records</Text>
+                                </TouchableOpacity>
+                            )}
+                        </View>
+                    )}
 
                     {/* PERMISSIONS */}
 
@@ -582,7 +632,7 @@ export default function MemberProfileScreen() {
                                             paddingVertical: 10,
                                         }}
                                     >
-                                        {canViewPrivate ? "No organization roles assigned" : "Organization roles are private"}
+                                        No organization roles assigned
                                     </Text>
                                 )}
                         </ScrollView>
@@ -618,20 +668,26 @@ export default function MemberProfileScreen() {
                     {currentUser?.role === 'admin' &&
                         member?.role !== 'admin' &&
                         member?.user_id !== currentUser?.user_id && (
-                            <TouchableOpacity
-                                style={styles.deleteButton}
-                                onPress={handleDeleteMember}
-                            >
-                                <Ionicons
-                                    name="warning-outline"
-                                    size={22}
-                                    color="#fff"
-                                />
-
-                                <Text style={styles.deleteButtonText}>
-                                    Delete Member
-                                </Text>
-                            </TouchableOpacity>
+                            <View style={styles.card}>
+                                {!!deleteError && <Text style={{ color: theme.danger, marginBottom: 12 }}>{deleteError}</Text>}
+                                {!confirmDelete ? (
+                                    <TouchableOpacity accessibilityRole="button" disabled={deleteBusy} style={styles.deleteButton} onPress={() => { setConfirmDelete(true); setDeleteError(''); }}>
+                                        <Ionicons name="warning-outline" size={22} color="#fff" />
+                                        <Text style={styles.deleteButtonText}>Delete Member</Text>
+                                    </TouchableOpacity>
+                                ) : (
+                                    <>
+                                        <Text style={{ color: theme.danger, fontSize: 16, fontWeight: '700' }}>Permanently delete {member.name}?</Text>
+                                        <Text style={{ color: theme.subtitle, marginVertical: 12 }}>This removes the account, attendance and member uniform records. Historical fees are retained.</Text>
+                                        <TouchableOpacity accessibilityRole="button" disabled={deleteBusy} onPress={() => setConfirmDelete(false)} style={{ padding: 14, alignItems: 'center' }}>
+                                            <Text style={{ color: theme.accent, fontWeight: '700' }}>Cancel</Text>
+                                        </TouchableOpacity>
+                                        <TouchableOpacity accessibilityRole="button" disabled={deleteBusy} style={[styles.deleteButton, { opacity: deleteBusy ? 0.6 : 1 }]} onPress={() => void handleDeleteMember()}>
+                                            <Text style={styles.deleteButtonText}>{deleteBusy ? 'Deleting…' : 'Confirm Delete'}</Text>
+                                        </TouchableOpacity>
+                                    </>
+                                )}
+                            </View>
                         )}
                 </View>
             </ScrollView >

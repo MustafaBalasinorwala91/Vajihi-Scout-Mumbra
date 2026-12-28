@@ -4,11 +4,9 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { isAxiosError } from 'axios';
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme } from '../contexts/ThemeContext';
-import { registerForPushNotifications } from '../services/notificationService';
 import api from '../services/api';
 import { wp } from '../utils/responsive';
 import { rf } from '../utils/fonts';
@@ -43,16 +41,7 @@ export default function LoginScreen() {
       }
       await saveUser(data.user, data.session_token);
       setPassword('');
-      const sessionToken: string = data.session_token;
-      void (async () => {
-        try {
-          const expoToken = await registerForPushNotifications();
-          if (!expoToken || await AsyncStorage.getItem('session_token') !== sessionToken) return;
-          await api.post('/notifications/register-token', { expo_push_token: expoToken }, { headers: { Authorization: `Bearer ${sessionToken}` } });
-        } catch {
-          // Push registration is optional and must not interrupt login.
-        }
-      })();
+
     } catch (error) {
       let message = 'Unable to sign in. Please try again.';
       if (isAxiosError(error)) {
