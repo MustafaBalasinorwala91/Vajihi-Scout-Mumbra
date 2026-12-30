@@ -4,6 +4,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import BadgeCard from '../../components/BadgeCard';
 import FavouriteItem from '../../components/FavouriteItem';
 import AchievementCard from '../../components/AchievementCard';
+import IdentityCardLink from '../../components/identity/IdentityCardLink';
 import { rf } from '../../utils/fonts';
 import {
   View,
@@ -23,7 +24,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { useTheme } from '../../contexts/ThemeContext';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../../contexts/AuthContext';
-import { useRouter, useFocusEffect } from 'expo-router';
+import { useRouter, useFocusEffect, type Href } from 'expo-router';
 import api from '../../services/api';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { isAxiosError } from 'axios';
@@ -560,6 +561,9 @@ export default function ProfileScreen() {
         </LinearGradient>
 
         <View style={styles.mainContent}>
+          {!editing && !completionRequired && user?.user_id && (
+            <IdentityCardLink onPress={() => router.push('/identity-card' as Href)} />
+          )}
           {!editing && !completionRequired && user?.role === "member" && <AchievementCard memberId={user.user_id} />}
           <View
             style={[

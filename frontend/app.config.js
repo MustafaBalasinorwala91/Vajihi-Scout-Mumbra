@@ -8,7 +8,11 @@ module.exports = ({ config }) => {
     return {
         ...config,
         name: 'Vajihi Scout (Test)',
-        version: '4.2.0',
+        version: config.version,
+        extra: {
+            ...config.extra,
+            vajihiPushTest: true,
+        },
         updates: {
             ...config.updates,
             enabled: false,

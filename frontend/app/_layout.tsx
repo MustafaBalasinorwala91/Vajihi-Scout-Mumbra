@@ -9,6 +9,7 @@ import {
   Stack,
   useRouter,
   useRootNavigationState,
+  usePathname,
 } from 'expo-router';
 import Constants, { ExecutionEnvironment } from 'expo-constants';
 import { StatusBar } from 'expo-status-bar';
@@ -17,14 +18,16 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { ThemeProvider, useTheme } from '@/contexts/ThemeContext';
 import { AuthProvider, useAuth } from '@/contexts/AuthContext';
-import { announcementHref, isAnnouncementId } from '../services/announcements';
+import { notificationResponseHref } from '../services/notificationRouting';
 
 import { useStartupSound } from '@/hooks/useStartupSound';
+import { AppUpdateProvider } from '../contexts/AppUpdateContext';
 
 function RootNavigator() {
   useStartupSound();
   const router = useRouter();
   const rootNavigationState = useRootNavigationState();
+  const pathname = usePathname();
   const handledNotification = useRef<string | null>(null);
   const { darkMode, theme, loadingTheme } = useTheme();
   useEffect(() => {
@@ -73,12 +76,8 @@ function RootNavigator() {
 
           const request = response.notification.request;
 
-          const data = request.content.data;
-          const announcementId = data?.screen === 'announcement' && isAnnouncementId(data?.announcement_id)
-            ? data.announcement_id : null;
-          if (!announcementId && data?.screen !== 'notifications') {
-            return;
-          }
+          const destination = notificationResponseHref(request.content.data);
+          if (!destination) return;
 
           if (
             handledNotification.current === request.identifier
@@ -88,7 +87,7 @@ function RootNavigator() {
 
           handledNotification.current = request.identifier;
 
-          router.navigate(announcementId ? announcementHref(announcementId) : '/notifications');
+          router.navigate(destination);
 
           void Notifications
             .clearLastNotificationResponseAsync()
@@ -120,6 +119,7 @@ function RootNavigator() {
     rootNavigationState?.key,
     signedIn,
     needsProfile,
+    user?.user_id,
     loadingTheme,
   ]);
   const navigationTheme = useMemo(() => {
@@ -133,6 +133,7 @@ function RootNavigator() {
 
   return (
     <NavigationThemeProvider value={navigationTheme}>
+      <AppUpdateProvider autoCheckEnabled={Boolean(rootNavigationState?.key) && !loading && ['/', '/login', '/home', '/(tabs)/home'].includes(pathname)}>
       <StatusBar style={darkMode ? 'light' : 'dark'} />
       <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: theme.background } }}>
         <Stack.Screen name="index" />
@@ -148,6 +149,7 @@ function RootNavigator() {
           <Stack.Screen name="(tabs)" />
           <Stack.Screen name="settings" />
           <Stack.Screen name="notifications" />
+          <Stack.Screen name="notification-target" />
           <Stack.Screen name="announcements" />
           <Stack.Screen name="announcement-details" />
           <Stack.Screen name="about-band" />
@@ -170,6 +172,7 @@ function RootNavigator() {
           <Stack.Protected guard={hasPermission('attendance')}>
             <Stack.Screen name="attendance-members" />
           </Stack.Protected>
+          <Stack.Screen name="identity-card" options={{ headerShown: false }} />
           <Stack.Screen name="achievements" />
           <Stack.Screen name="learning-centre" />
           <Stack.Screen name="members-directory" />
@@ -197,6 +200,7 @@ function RootNavigator() {
           </Stack.Protected>
         </Stack.Protected>
       </Stack>
+      </AppUpdateProvider>
     </NavigationThemeProvider>
   );
 }

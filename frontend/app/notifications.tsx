@@ -10,9 +10,10 @@ import { useAuth } from '../contexts/AuthContext';
 import { wp, hp } from '../utils/responsive';
 import { rf } from '../utils/fonts';
 import api from '../services/api';
-import { announcementHref, isAnnouncementId } from '../services/announcements';
+import { isAnnouncementId } from '../services/announcements';
+import { localNotificationHref } from '../services/notificationRouting';
 
-type Notification = { notification_id: string; title: string; message: string; created_at: string; announcement_id?: string | null };
+type Notification = { notification_id: string; title: string; message: string; created_at: string; announcement_id?: string | null; notification_kind?: string | null };
 function isNotification(value: unknown): value is Notification {
     if (!value || typeof value !== 'object') return false;
     const n = value as Partial<Notification>;
@@ -82,12 +83,15 @@ export default function NotificationsScreen() {
                     ListEmptyComponent={!error ? <View style={styles.emptyWrapper}><Ionicons name="notifications-off-outline" size={70} color={theme.subtitle} /><Text style={styles.emptyTitle}>No Notifications Yet</Text><Text style={styles.emptySubtext}>Organization updates will appear here</Text></View> : null}
                     renderItem={({ item }) => <TouchableOpacity style={styles.card}
                         activeOpacity={0.8}
-                        disabled={!isAnnouncementId(item.announcement_id)}
-                        accessibilityRole={isAnnouncementId(item.announcement_id) ? 'button' : undefined}
-                        onPress={() => { if (isAnnouncementId(item.announcement_id)) router.push(announcementHref(item.announcement_id)); }}>
-                        <View style={styles.iconContainer}><Text style={styles.icon}>{isAnnouncementId(item.announcement_id) ? '📢' : item.title.includes('Attendance') ? '📅' : item.title.includes('Fee') ? '💰' : item.title.includes('Permission') ? '🛡' : item.title.includes('Profile') ? '👤' : '🔔'}</Text></View>
+                        disabled={!localNotificationHref(item.notification_id, item.announcement_id)}
+                        accessibilityRole={localNotificationHref(item.notification_id, item.announcement_id) ? 'button' : undefined}
+                        onPress={() => {
+                            const destination = localNotificationHref(item.notification_id, item.announcement_id);
+                            if (destination) router.push(destination);
+                        }}>
+                        <View style={styles.iconContainer}><Text style={styles.icon}>{item.notification_kind === 'app_release' ? '⬇️' : isAnnouncementId(item.announcement_id) ? '📢' : item.title.includes('Attendance') ? '📅' : item.title.includes('Fee') ? '💰' : item.title.includes('Permission') ? '🛡' : item.title.includes('Profile') ? '👤' : '🔔'}</Text></View>
                         <View style={styles.content}><Text style={styles.cardTitle}>{item.title}</Text><Text style={styles.message}>{item.message}</Text><Text style={styles.timeText}>{dateLabel(item.created_at)}</Text>
-                            {isAnnouncementId(item.announcement_id) && <Text style={{ color: theme.accent, fontWeight: '700', marginTop: 8 }}>Open announcement ›</Text>}
+                            {localNotificationHref(item.notification_id, item.announcement_id) && <Text style={{ color: theme.accent, fontWeight: '700', marginTop: 8 }}>{item.notification_kind === 'app_release' ? 'Check for Updates ›' : isAnnouncementId(item.announcement_id) ? 'Open announcement ›' : 'View details ›'}</Text>}
                         </View>
                     </TouchableOpacity>}
                 />

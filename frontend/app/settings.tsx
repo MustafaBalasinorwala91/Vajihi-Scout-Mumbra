@@ -17,7 +17,6 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons, MaterialIcons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useRouter } from 'expo-router';
-import Constants from 'expo-constants';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { isAxiosError } from 'axios';
 import api from '../services/api';
@@ -25,6 +24,7 @@ import { wp, hp } from '../utils/responsive';
 import { rf } from '../utils/fonts';
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme } from '../contexts/ThemeContext';
+import { useAppUpdates } from '../contexts/AppUpdateContext';
 import { STARTUP_SOUND_KEY } from '../hooks/useStartupSound';
 const STORAGE_KEYS = {
     language: 'vajihi_settings_language',
@@ -109,7 +109,7 @@ export default function SettingsScreen() {
     const router = useRouter();
     const { logout, user } = useAuth();
     const insets = useSafeAreaInsets();
-    const version = Constants.expoConfig?.version ?? 'Unknown';
+    const { version, build, canCheck, checking, checkForUpdates } = useAppUpdates();
     const { darkMode, theme, setDarkMode } = useTheme();
     const [startupSound, setStartupSound] = useState(true);
     const [startupSoundReady, setStartupSoundReady] = useState(false);
@@ -579,7 +579,7 @@ export default function SettingsScreen() {
                     <SettingsCard
                         icon="information-circle-outline"
                         title="App Info"
-                        subtitle="App version and community details"
+                        subtitle={`Version ${version}${build ? ` · Build ${build}` : ''}`}
                         right={
                             <Ionicons
                                 name="chevron-forward"
@@ -594,6 +594,20 @@ export default function SettingsScreen() {
                             )
                         }
                     />
+                    {Platform.OS === 'android' && <SettingsCard
+                        icon="cloud-download-outline"
+                        title="Check for Updates"
+                        subtitle={checking ? 'Checking for updates…' : canCheck
+                            ? `Installed version ${version}`
+                            : 'Available in an installed release APK'}
+                        right={checking
+                            ? <ActivityIndicator size="small" color={theme.accent} />
+                            : <Ionicons name="chevron-forward" size={22} color={theme.subtitle} />}
+                        onPress={() => {
+                            if (!canCheck) showDialog('Updates unavailable', 'Open the installed Vajihi Scout release or test APK to check for updates.');
+                            else if (!checking) checkForUpdates();
+                        }}
+                    />}
                     <Text style={[styles.sectionTitle, { color: theme.section }]}>
                         Account
                     </Text>

@@ -2,7 +2,7 @@
   "expo": {
     "name": "Vajihi Scout Mumbra",
     "slug": "vajihi-scout-mumbra",
-    "version": "4.2.0",
+    "version": "4.3.0",
     "orientation": "portrait",
     "icon": "./assets/images/launcher-icon.png",
     "scheme": "vajihiscout",
@@ -24,7 +24,8 @@
       },
       "edgeToEdgeEnabled": true,
       "permissions": [
-        "android.permission.CAMERA"
+        "android.permission.CAMERA",
+        "android.permission.VIBRATE"
       ],
       "blockedPermissions": [
         "android.permission.RECORD_AUDIO"
@@ -52,6 +53,14 @@
           "photosPermission": "Access photos for profile picture",
           "cameraPermission": "Take photos for profile picture",
           "microphonePermission": false
+        }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow Vajihi Scout to scan member identity cards.",
+          "recordAudioAndroid": false,
+          "barcodeScannerEnabled": true
         }
       ],
       "expo-web-browser",

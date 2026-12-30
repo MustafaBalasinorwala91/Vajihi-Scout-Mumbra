@@ -22,6 +22,7 @@ import { Ionicons } from '@expo/vector-icons';
 import BadgeCard from '../components/BadgeCard';
 import FavouriteItem from '../components/FavouriteItem';
 import AchievementCard from '../components/AchievementCard';
+import IdentityCardLink from '../components/identity/IdentityCardLink';
 
 import { useLocalSearchParams, useRouter, type Href } from 'expo-router';
 
@@ -358,6 +359,9 @@ export default function MemberProfileScreen() {
 
                 {/* PERSONAL INFO */}
                 <View style={styles.mainContent}>
+                    {member?.user_id && (currentUser?.user_id === member.user_id || currentUser?.role === 'admin' || currentUser?.permissions?.members) && (
+                        <IdentityCardLink own={currentUser?.user_id === member.user_id} onPress={() => router.push({ pathname: '/identity-card', params: { user_id: member.user_id } } as unknown as Href)} />
+                    )}
                     {member?.role === "member" && member?.user_id && <AchievementCard memberId={member.user_id} />}
                     <View style={styles.card}>
                         <Text style={styles.sectionTitle}>

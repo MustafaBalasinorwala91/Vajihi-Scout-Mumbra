@@ -101,6 +101,7 @@ export default function HomeScreen() {
   }, [user?.user_id, attendance, fees, year]);
   useFocusEffect(useCallback(() => { void load(); return () => request.current?.abort(); }, [load]));
   const actions: Action[] = [
+    { title: 'My Identity Card', description: 'Digital membership & QR attendance', icon: 'card', colors: ['#5B3DF5', '#2B145A'], route: '/identity-card' as Href },
     { title: attendance ? 'Mark Attendance' : 'My Attendance', description: attendance ? 'Mark & manage member attendance' : 'View your attendance records', icon: 'checkmark-circle', colors: ['#5B3DF5', '#2B145A'], route: '/(tabs)/attendance' },
     { title: fees ? 'Manage Fees' : 'My Fees', description: fees ? 'Collect & track member fees' : 'View your fee records', icon: 'cash', colors: ['#6A3DFF', '#2B145A'], route: '/(tabs)/fees' },
     { title: hasPermission('inventory') || hasPermission('uniforms') ? 'Manage Inventory' : 'Inventory', description: 'View uniforms and inventory items', icon: 'construct', colors: ['#5B3DF5', '#32106E'], route: '/(tabs)/inventory' },

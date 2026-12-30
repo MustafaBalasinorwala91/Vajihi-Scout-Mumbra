@@ -31,8 +31,9 @@ import {
     useRouter,
 } from 'expo-router';
 import { useAuth } from '../contexts/AuthContext';
+import AttendanceQRScanner, { type ScanFeedback } from '../components/identity/AttendanceQRScanner';
 
-type Member = { user_id: string; name: string; role?: string; tag?: string; instrument?: string };
+type Member = { user_id: string; name: string; role?: string; tag?: string; instrument?: string; picture?: string | null };
 type Entry = { attendance_id?: string; status: 'present' | 'absent' };
 type Tag = { value: string; name: string; color?: string };
 const validStatus = (v: unknown): v is Entry['status'] => v === 'present' || v === 'absent';
@@ -53,6 +54,9 @@ export default function AttendanceMembersScreen() {
     const [uncertain, setUncertain] = useState(false);
     const [search, setSearch] = useState('');
     const [attendanceMap, setAttendanceMap] = useState<Record<string, Entry>>({});
+    const [scannerOpen, setScannerOpen] = useState(false);
+    const mapRef = useRef(attendanceMap);
+    mapRef.current = attendanceMap;
     const lock = useRef(false);
     const submissionId = useRef(Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + '-' + Math.random().toString(36).slice(2));
     const original = useRef<Record<string, Entry>>({});
@@ -94,9 +98,29 @@ export default function AttendanceMembersScreen() {
         };
         void load(); return () => controller.abort();
     }, [canManageAttendance, validParams, isEditMode, session_id, selectedDate, attendanceType, user?.user_id]);
+    const canScan = !isEditMode && isFocused && canManageAttendance && validParams && !loading && !saving && !error && !uncertain && members.length > 0;
+    useEffect(() => {
+        setScannerOpen(false);
+    }, [isFocused, selectedDate, attendanceType, eventName, session_id, user?.user_id, canScan]);
+    const onVerified = (userId: string): ScanFeedback => {
+        const member = members.find(m => m.user_id === userId);
+        if (!canScan || lock.current || !member) return { name: 'Member unavailable', status: 'not-in-roster' };
+        const previous = mapRef.current[userId]?.status;
+        if (previous === 'present') return { name: member.name, picture: member.picture, status: 'already' };
+        // Update the same attendance draft used by the manual buttons.
+        const next: Record<string, Entry> = {
+            ...mapRef.current,
+            [userId]: { ...mapRef.current[userId], status: 'present' },
+        };
+        mapRef.current = next;
+        setAttendanceMap(next);
+        return { name: member.name, picture: member.picture, status: previous === 'absent' ? 'changed' : 'present' };
+    };
     const updateAttendance = (userId: string, status: Entry['status']) => {
         if (lock.current || loading || error || uncertain || !canManageAttendance) return;
-        setAttendanceMap(prev => ({ ...prev, [userId]: { ...prev[userId], status } }));
+        const next: Record<string, Entry> = { ...mapRef.current, [userId]: { ...mapRef.current[userId], status } };
+        mapRef.current = next;
+        setAttendanceMap(next);
     };
     const saveAttendance = () => {
         if (lock.current || loading || error || uncertain || !canManageAttendance || !validParams || !hasAttendance) return;
@@ -252,6 +276,32 @@ export default function AttendanceMembersScreen() {
 
             </View>
 
+            {!isEditMode && !loading && !error && (
+                <TouchableOpacity
+                    accessibilityRole="button"
+                    accessibilityLabel="Scan member QR code"
+                    disabled={!canScan || Platform.OS === 'web'}
+                    onPress={() => setScannerOpen(true)}
+                    style={{
+                        marginHorizontal: 18, marginTop: 16, marginBottom: 12, minHeight: 48, padding: 12,
+                        borderRadius: 15, backgroundColor: '#5B3DF5', flexDirection: 'row',
+                        alignItems: 'center', justifyContent: 'center', gap: 10, opacity: canScan && Platform.OS !== 'web' ? 1 : 0.5
+                    }}
+                >
+                    <Ionicons name="scan-outline" size={23} color="#FFFFFF" />
+                    <Text style={{ color: '#FFFFFF', fontSize: rf(14), fontWeight: '800' }}>Scan Member QR Code</Text>
+                </TouchableOpacity>
+            )}
+            {scannerOpen && canScan && Platform.OS !== 'web' && (
+                <AttendanceQRScanner
+                    eventName={eventName || attendanceType}
+                    date={selectedDate}
+                    present={members.filter(m => attendanceMap[m.user_id]?.status === 'present').length}
+                    total={members.length}
+                    onVerified={onVerified}
+                    onClose={() => setScannerOpen(false)}
+                />
+            )}
             {/* MEMBERS */}
             <ScrollView
                 contentContainerStyle={{
