@@ -61,7 +61,7 @@ class IdentityEndpointTests(unittest.TestCase):
                        "role": "member", "its_no": "12345678", "phone": "1234567890",
                        "email_id": "sample@example.invalid", "parent_contact": "1234567890",
                        "full_address": "Sample address", "birth_date": "01/01/2000",
-                       "password_hash": "must-not-leak", "permissions": {}}
+                       "picture": "data:image/jpeg;base64,TEST", "password_hash": "must-not-leak", "permissions": {}}
         self.marker = {"user_id": "user_000000000001", "name": "Marker", "role": "member",
                        "permissions": {"attendance": True}}
         self.manager = {"user_id": "user_000000000002", "name": "Manager", "role": "member",
@@ -123,6 +123,17 @@ class IdentityEndpointTests(unittest.TestCase):
         self.assertEqual(result.json(), {"user_id": self.member["user_id"], "name": self.member["name"]})
         self.assertEqual(self.client.post("/identity-card/qr", headers=self.h(self.admin)).status_code, 403)
         self.assertEqual(self.client.post(path, json={"token": qr}).status_code, 401)
+
+    def test_verify_picture_is_opt_in_and_permission_checked(self):
+        qr = self.client.post("/identity-card/qr", headers=self.h(self.member)).json()["token"]
+        path = "/identity-card/verify?include_picture=true"
+        denied = self.client.post(path, json={"token": qr}, headers=self.h(self.member))
+        self.assertEqual(denied.status_code, 403)
+        result = self.client.post(path, json={"token": qr}, headers=self.h(self.marker))
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json(), {"user_id": self.member["user_id"], "name": self.member["name"],
+                                         "picture": self.member["picture"]})
+        self.assertEqual(result.headers["cache-control"], "private, no-store")
 
     def test_missing_key_disables_only_qr(self):
         with patch.dict("os.environ", {"VAJIHI_IDENTITY_QR_SECRET": ""}):

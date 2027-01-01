@@ -103,7 +103,7 @@ export default function UniformsScreen() {
       }
 
       const response = await fetch(
-        `${apiBase}/uniforms/catalog`,
+        `${apiBase}/uniforms/catalog?summary=true`,
         {
           method: 'GET',
           headers: {

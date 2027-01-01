@@ -151,7 +151,7 @@ export default function UniformInventoryScreen() {
 
                     catalogId
                         ? fetch(
-                            `${API_BASE}/uniforms/catalog/${catalogId}`,
+                            `${API_BASE}/uniforms/catalog/${encodeURIComponent(catalogId)}?include_images=false`,
                             {
                                 method: 'GET',
                                 headers,

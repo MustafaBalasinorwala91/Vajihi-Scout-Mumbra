@@ -26,6 +26,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../../contexts/AuthContext';
 import { useRouter, useFocusEffect, type Href } from 'expo-router';
 import api from '../../services/api';
+import { loadAttendanceStats } from '../../services/attendanceStats';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { isAxiosError } from 'axios';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -318,19 +319,18 @@ export default function ProfileScreen() {
     if (!userId || completionRequired) return;
     const options = { signal: controller.signal };
     const results = await Promise.allSettled([
-      api.get('/attendance/my-stats/practice', options),
-      api.get('/attendance/my-stats/khidmat', options),
-      api.get('/attendance/my-stats/duties', options),
+      loadAttendanceStats(false, controller.signal),
       api.get('/tags', options),
     ]);
     if (controller.signal.aborted) return;
-    const stats = (index: number) => {
-      const result = results[index];
-      const data = result.status === 'fulfilled' ? result.value.data : null;
-      return data && ['percentage', 'present', 'total'].every(key => typeof data[key] === 'number' && Number.isFinite(data[key])) ? data : null;
+    const batch = results[0].status === 'fulfilled' ? results[0].value : null;
+    const stats = (kind: 'practice' | 'khidmat' | 'duties') => {
+      const data = batch?.[kind];
+      return data && typeof data.total === 'number' && Number.isFinite(data.total)
+        ? { ...data, total: data.total } : null;
     };
-    setPracticeStats(stats(0)); setKhidmatStats(stats(1)); setDutiesStats(stats(2));
-    const tags = results[3];
+    setPracticeStats(stats('practice')); setKhidmatStats(stats('khidmat')); setDutiesStats(stats('duties'));
+    const tags = results[1];
     setPositionTags(tags.status === 'fulfilled' && Array.isArray(tags.value.data) ? tags.value.data : []);
   }, [userId, completionRequired]);
   useFocusEffect(useCallback(() => {

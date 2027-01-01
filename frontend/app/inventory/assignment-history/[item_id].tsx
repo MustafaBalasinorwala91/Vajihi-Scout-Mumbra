@@ -119,7 +119,7 @@ export default function AssignmentHistoryScreen() {
             setMembers([]);
             // Older records may lack an embedded member name.
             try {
-                const response = await api.get('/attendance/members');
+                const response = await api.get('/attendance/members?include_picture=false');
                 if (sequence === request.current && Array.isArray(response.data)) setMembers(response.data);
             } catch { /* History remains available without optional lookup. */ }
         } catch (err: unknown) {

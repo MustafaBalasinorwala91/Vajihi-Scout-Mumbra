@@ -87,7 +87,7 @@ export default function OthersScreen() {
         setLoading(!refresh);
         setRefreshing(refresh);
         try {
-            const { data } = await api.get('/inventory', { params: { category: 'other' }, signal: controller.signal });
+            const { data } = await api.get('/inventory', { params: { category: 'other', summary: true }, signal: controller.signal });
             if (!Array.isArray(data) || data.some(item => !item || typeof item.item_id !== 'string' || typeof item.name !== 'string' || item.category !== 'other')) {
                 throw new Error('Invalid inventory response.');
             }

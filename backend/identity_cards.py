@@ -167,16 +167,19 @@ def create_identity_router(db, get_current_user, require_permission):
 
     @router.post("/verify")
     async def verify_qr(data: VerifyIdentityQR, response: Response,
-                        user=Depends(get_current_user)):
+                        user=Depends(get_current_user), include_picture: bool = False):
         response.headers["Cache-Control"] = "private, no-store"
         await require_permission("attendance", user)
         member_id = verify_token(data.token, _secret(), int(time.time()))
+        fields = {"_id": 0, "user_id": 1, "name": 1}
+        if include_picture:
+            fields["picture"] = 1
         member = await db.users.find_one(
-            {"user_id": member_id, "role": {"$ne": "admin"}},
-            {"_id": 0, "user_id": 1, "name": 1},
+            {"user_id": member_id, "role": {"$ne": "admin"}}, fields,
         )
         if not member:
             raise HTTPException(404, "Member is no longer eligible for attendance")
-        return {"user_id": member["user_id"], "name": member["name"]}
+        return {"user_id": member["user_id"], "name": member["name"],
+                **({"picture": member.get("picture")} if include_picture else {})}
 
     return router

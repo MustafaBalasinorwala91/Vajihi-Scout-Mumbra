@@ -71,7 +71,7 @@ export default function AttendanceMembersScreen() {
         if (!canManageAttendance || !validParams) { setError('Access restricted or invalid attendance details.'); setLoading(false); return; }
         const load = async () => {
             try {
-                const response = await api.get(isEditMode ? `/attendance/history-details/${encodeURIComponent(session_id!)}` : '/attendance/members', { signal: controller.signal });
+                const response = await api.get(isEditMode ? `/attendance/history-details/${encodeURIComponent(session_id!)}` : '/attendance/members?include_picture=false', { signal: controller.signal });
                 const rows = response.data;
                 if (!Array.isArray(rows) || !rows.length || rows.some(r => typeof r.user_id !== 'string' || !r.user_id || typeof r.name !== 'string') || new Set(rows.map(r => r.user_id)).size !== rows.length) throw new Error('Invalid member records');
                 const map: Record<string, Entry> = {};
@@ -85,7 +85,7 @@ export default function AttendanceMembersScreen() {
                 if (controller.signal.aborted) return;
                 original.current = map; setAttendanceMap(map); setMembers([...rows].sort((a, b) => a.name.localeCompare(b.name)));
                 // Optional current metadata never determines the historical roster.
-                void Promise.allSettled([api.get('/tags', { signal: controller.signal }), ...(isEditMode ? [api.get('/attendance/members', { signal: controller.signal })] : [])]).then(results => {
+                void Promise.allSettled([api.get('/tags', { signal: controller.signal }), ...(isEditMode ? [api.get('/attendance/members?include_picture=false', { signal: controller.signal })] : [])]).then(results => {
                     if (controller.signal.aborted) return;
                     const tags = results[0]; if (tags.status === 'fulfilled' && Array.isArray(tags.value.data)) setPositionTags(tags.value.data);
                     const roster = results[1]; if (roster?.status === 'fulfilled' && Array.isArray(roster.value.data)) {
@@ -102,11 +102,11 @@ export default function AttendanceMembersScreen() {
     useEffect(() => {
         setScannerOpen(false);
     }, [isFocused, selectedDate, attendanceType, eventName, session_id, user?.user_id, canScan]);
-    const onVerified = (userId: string): ScanFeedback => {
+    const onVerified = (userId: string, picture?: string | null): ScanFeedback => {
         const member = members.find(m => m.user_id === userId);
         if (!canScan || lock.current || !member) return { name: 'Member unavailable', status: 'not-in-roster' };
         const previous = mapRef.current[userId]?.status;
-        if (previous === 'present') return { name: member.name, picture: member.picture, status: 'already' };
+        if (previous === 'present') return { name: member.name, picture: picture === undefined ? member.picture : picture, status: 'already' };
         // Update the same attendance draft used by the manual buttons.
         const next: Record<string, Entry> = {
             ...mapRef.current,
@@ -114,7 +114,7 @@ export default function AttendanceMembersScreen() {
         };
         mapRef.current = next;
         setAttendanceMap(next);
-        return { name: member.name, picture: member.picture, status: previous === 'absent' ? 'changed' : 'present' };
+        return { name: member.name, picture: picture === undefined ? member.picture : picture, status: previous === 'absent' ? 'changed' : 'present' };
     };
     const updateAttendance = (userId: string, status: Entry['status']) => {
         if (lock.current || loading || error || uncertain || !canManageAttendance) return;

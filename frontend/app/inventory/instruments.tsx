@@ -88,7 +88,7 @@ export default function InstrumentsScreen() {
         setLoading(!refresh);
         setRefreshing(refresh);
         try {
-            const { data } = await api.get('/inventory', { params: { category: 'instrument' }, signal: controller.signal });
+            const { data } = await api.get('/inventory', { params: { category: 'instrument', summary: true }, signal: controller.signal });
             if (!Array.isArray(data) || data.some(item => !item || typeof item.item_id !== 'string' || typeof item.name !== 'string' || item.category !== 'instrument')) {
                 throw new Error('Invalid inventory response.');
             }

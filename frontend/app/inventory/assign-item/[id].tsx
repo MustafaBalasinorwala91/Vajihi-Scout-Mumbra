@@ -82,7 +82,7 @@ export default function AssignInventoryItemScreen() {
             if (typeof id !== 'string' || !id) throw new Error('Inventory item ID is missing.');
             const [itemResponse, listResponse] = await Promise.all([
                 api.get(`/inventory/${encodeURIComponent(id)}`),
-                api.get('/attendance/members'),
+                api.get('/attendance/members?include_picture=false'),
             ]);
             if (sequence !== request.current) return;
             if (itemResponse.data?.item_id !== id || !Array.isArray(listResponse.data)) throw new Error('Invalid inventory response.');

@@ -18,7 +18,7 @@ export type ScanFeedback = {
 
 type Props = {
     onClose: () => void;
-    onVerified: (userId: string) => ScanFeedback;
+    onVerified: (userId: string, picture?: string | null) => ScanFeedback;
     eventName: string;
     date: string;
     present: number;
@@ -84,11 +84,12 @@ export default function AttendanceQRScanner({ onClose, onVerified, eventName, da
                 setError('This is not a Vajihi attendance QR.');
                 return;
             }
-            const response = await api.post('/identity-card/verify', { token: data }, { signal: controller.signal });
+            const response = await api.post('/identity-card/verify?include_picture=true', { token: data }, { signal: controller.signal });
             if (!live.current || controller.signal.aborted) return;
             const id = response.data?.user_id;
             if (typeof id !== 'string' || !id) throw new Error('Invalid response');
-            const result = verified.current(id);
+            const picture = response.data?.picture;
+            const result = verified.current(id, typeof picture === 'string' || picture === null ? picture : undefined);
             setFeedback(result);
             if (result.status !== 'not-in-roster' && Platform.OS !== 'web') {
                 try { Vibration.vibrate(70); } catch { /* feedback must not affect the draft */ }

@@ -4,6 +4,7 @@ import { useFocusEffect, useRouter, type Href } from 'expo-router';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useAuth } from '../../contexts/AuthContext';
 import api from '../../services/api';
+import { loadAttendanceStats } from '../../services/attendanceStats';
 import HeaderSection from '../../components/home/HeaderSection';
 import WelcomeCard from '../../components/home/WelcomeCard';
 import AnnouncementsSection from '../../components/home/AnnouncementsSection';
@@ -63,11 +64,8 @@ export default function HomeScreen() {
     setFailed(false);
     setStats(empty);
     const options = { signal: controller.signal };
-    const prefix = attendance ? '/attendance/overall-stats/' : '/attendance/my-stats/';
     const results = await Promise.allSettled([
-      api.get(prefix + 'practice', options),
-      api.get(prefix + 'khidmat', options),
-      api.get(prefix + 'duties', options),
+      loadAttendanceStats(attendance, controller.signal),
       api.get(
         fees ? '/fees/annual-summary' : '/fees/my/annual',
         { ...options, params: { year } }
@@ -75,28 +73,25 @@ export default function HomeScreen() {
     ]);
     if (controller.signal.aborted)
       return;
-    const percent = (r: typeof results[number]) => {
-      if (r.status !== 'fulfilled')
-        return '—';
-      const d = r.value.data;
-      return typeof d?.percentage === 'number' && Number(d.present) + Number(d.absent) > 0 ? `${d.percentage}%` : '—';
+    const batch = results[0].status === 'fulfilled' ? results[0].value : null;
+    const percent = (kind: 'practice' | 'khidmat' | 'duties') => {
+      const d = batch?.[kind];
+      return d && d.present + d.absent > 0 ? `${d.percentage}%` : '—';
     };
-    const f = results[3].status === 'fulfilled'
-      ? results[3].value.data
-      : null;
+    const f = results[1].status === 'fulfilled' ? results[1].value.data : null;
 
     const totals = f?.configured
       ? (fees ? f : f.summary)
       : null;
 
     setStats({
-      practice: percent(results[0]),
-      khidmat: percent(results[1]),
-      duties: percent(results[2]),
+      practice: percent('practice'),
+      khidmat: percent('khidmat'),
+      duties: percent('duties'),
       paid: money(totals?.total_paid),
       pending: money(totals?.total_pending),
     });
-    setFailed(results.some(r => r.status === 'rejected'));
+    setFailed(results.some(r => r.status === 'rejected') || !batch || Object.values(batch).some(v => v === null));
     setBusy(false);
   }, [user?.user_id, attendance, fees, year]);
   useFocusEffect(useCallback(() => { void load(); return () => request.current?.abort(); }, [load]));

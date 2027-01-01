@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Animated, StyleSheet, TouchableOpacity, View, AccessibilityInfo } from 'react-native';
+import { Animated, AppState, StyleSheet, TouchableOpacity, View, AccessibilityInfo } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter, useFocusEffect } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -27,21 +27,22 @@ export default function NotificationBell({ color = '#fff', size = rf(28) }: Prop
         setFocused(true);
         setHasUnread(false);
         const load = async () => {
-            if (pending || !active) return;
+            if (pending || !active || AppState.currentState === 'background' || AppState.currentState === 'inactive') return;
             pending = true;
             try {
                 const token = await AsyncStorage.getItem('session_token');
                 if (!active) return;
                 if (!token || !user?.user_id) { setHasUnread(false); return; }
-                const response = await api.get('/notifications/my', { signal: controller.signal });
-                if (active && Array.isArray(response.data)) setHasUnread(response.data.some(item => !item.is_read));
+                const response = await api.get('/notifications/unread-count', { signal: controller.signal });
+                if (active && typeof response.data?.count === 'number') setHasUnread(response.data.count > 0);
             } catch (error: any) {
                 if (active && [401, 403].includes(error?.response?.status)) setHasUnread(false);
             } finally { pending = false; }
         };
         void load();
         const timer = setInterval(load, 60000);
-        return () => { active = false; controller.abort(); clearInterval(timer); setFocused(false); };
+        const subscription = AppState.addEventListener('change', state => { if (state === 'active') void load(); });
+        return () => { active = false; controller.abort(); clearInterval(timer); subscription.remove(); setFocused(false); };
     }, [user?.user_id]));
     useEffect(() => {
         if (!hasUnread || !focused || reduceMotion) { shake.setValue(0); return; }

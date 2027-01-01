@@ -26,6 +26,11 @@ from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
+from performance import (
+    ATTENDANCE_TYPES, RequestTimingMiddleware, ReadCompressionMiddleware,
+    session_user_pipeline, attendance_stats_pipeline, attendance_stats,
+    uniform_list_projection, populate_uniform_stats,
+)
 from motor.motor_asyncio import AsyncIOMotorClient
 import os
 import logging
@@ -1327,10 +1332,21 @@ async def get_current_user(
             token = auth_header.replace("Bearer ", "")
     if not token:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    # Find session
-    session_doc = await db.user_sessions.find_one({"session_token": token}, {"_id": 0})
-    if not session_doc:
+    # Keep session/permission checks live on every request. Most handlers need
+    # identity/permissions, not the full Base64 profile photograph.
+    path = request.url.path.rstrip("/")
+    require_complete = os.getenv("REQUIRE_COMPLETE_PROFILE", "false").strip().lower() == "true"
+    include_picture = (
+        require_complete
+        or path in {"/api/auth/me", "/api/profile", "/api/identity-card/me"}
+        or path.startswith("/api/identity-card/member/")
+    )
+    sessions = await db.user_sessions.aggregate(
+        session_user_pipeline(token, User.model_fields, include_picture)
+    ).to_list(1)
+    if not sessions:
         raise HTTPException(status_code=401, detail="Invalid session")
+    session_doc = sessions[0]
     # Check expiry
     expires_at = session_doc["expires_at"]
     if isinstance(expires_at, str):
@@ -1339,15 +1355,12 @@ async def get_current_user(
         expires_at = expires_at.replace(tzinfo=timezone.utc)
     if expires_at < datetime.now(timezone.utc):
         raise HTTPException(status_code=401, detail="Session expired")
-    # Get user
-    user_doc = await db.users.find_one(
-        {"user_id": session_doc["user_id"]}, {"_id": 0, "password_hash": 0}
-    )
-    if not user_doc:
+    accounts = session_doc.get("account", [])
+    if not accounts:
         raise HTTPException(status_code=404, detail="User not found")
-    user = User(**user_doc)
+    user = User(**accounts[0])
     # Enable only after updated mobile/web clients have been tested and released.
-    if os.getenv("REQUIRE_COMPLETE_PROFILE", "false").strip().lower() == "true":
+    if require_complete:
         allowed = {
             ("GET", "/api/auth/me"),
             ("PUT", "/api/profile"),
@@ -2021,21 +2034,16 @@ async def get_members_directory(current_user: User = Depends(get_current_user)):
 
 
 @api_router.get("/attendance/members")
-async def get_attendance_members(current_user: User = Depends(get_current_user)):
-    members = await db.users.find(
-        {"role": {"$ne": "admin"}},
-        {
-            "_id": 0,
-            "user_id": 1,
-            "name": 1,
-            "role": 1,
-            "instrument": 1,
-            "picture": 1,
-            "permissions": 1,
-            "tag": 1,
-        },
-    ).to_list(1000)
-    return members
+async def get_attendance_members(
+    current_user: User = Depends(get_current_user), include_picture: bool = True,
+):
+    fields = {
+        "_id": 0, "user_id": 1, "name": 1, "role": 1,
+        "instrument": 1, "permissions": 1, "tag": 1,
+    }
+    if include_picture:
+        fields["picture"] = 1
+    return await db.users.find({"role": {"$ne": "admin"}}, fields).to_list(1000)
 
 
 # ============================================================
@@ -2628,28 +2636,24 @@ async def get_my_attendance_history(
     return result
 
 
+async def read_attendance_stats(types, current_user, *, overall):
+    query = {"attendance_type": {"$in": list(types)}}
+    if not overall:
+        query["user_id"] = current_user.user_id
+    rows = await db.attendance.aggregate(attendance_stats_pipeline(query)).to_list(None)
+    return attendance_stats(rows, types, overall)
+
+
+@api_router.get("/attendance/my-stats")
+async def get_all_my_attendance_stats(current_user: User = Depends(get_current_user)):
+    return await read_attendance_stats(ATTENDANCE_TYPES, current_user, overall=False)
+
+
 @api_router.get("/attendance/my-stats/{attendance_type}")
 async def get_my_attendance_stats(
     attendance_type: str, current_user: User = Depends(get_current_user)
 ):
-    """Get attendance stats for current logged-in user"""
-    records = await db.attendance.find(
-        {
-            "user_id": current_user.user_id,
-            "attendance_type": attendance_type,
-        },
-        {"_id": 0},
-    ).to_list(None)
-    present = len([r for r in records if r["status"] == "present"])
-    absent = len([r for r in records if r["status"] == "absent"])
-    total = present + absent
-    percentage = round((present / total) * 100) if total > 0 else 0
-    return {
-        "present": present,
-        "absent": absent,
-        "total": total,
-        "percentage": percentage,
-    }
+    return (await read_attendance_stats((attendance_type,), current_user, overall=False))[attendance_type]
 
 
 @api_router.get("/attendance/user/{user_id}/{attendance_type}")
@@ -2786,16 +2790,15 @@ async def get_attendance_history_details(
     current_user: User = Depends(get_current_user),
 ):
     records = await db.attendance.find({"session_id": session_id}).to_list(None)
+    ids = list({record["user_id"] for record in records})
+    users = await db.users.find(
+        {"user_id": {"$in": ids}},
+        {"_id": 0, "user_id": 1, "name": 1, "role": 1},
+    ).to_list(None) if ids else []
+    by_id = {user["user_id"]: user for user in users}
     result = []
     for record in records:
-        user = await db.users.find_one(
-            {"user_id": record["user_id"]},
-            {
-                "_id": 0,
-                "name": 1,
-                "role": 1,
-            },
-        )
+        user = by_id.get(record["user_id"])
         result.append(
             {
                 "attendance_id": record["attendance_id"],
@@ -2919,33 +2922,19 @@ async def get_attendance_history(
     return result
 
 
+@api_router.get("/attendance/overall-stats")
+async def get_all_overall_attendance_stats(current_user: User = Depends(get_current_user)):
+    await require_permission("attendance", current_user)
+    return await read_attendance_stats(ATTENDANCE_TYPES, current_user, overall=True)
+
+
 @api_router.get("/attendance/overall-stats/{attendance_type}")
 async def get_overall_attendance_stats(
     attendance_type: str,
     current_user: User = Depends(get_current_user),
 ):
     await require_permission("attendance", current_user)
-    records = await db.attendance.find(
-        {"attendance_type": attendance_type},
-        {
-            "_id": 0,
-            "date": 1,
-            "event_name": 1,
-            "status": 1,
-            "session_id": 1,
-        },
-    ).to_list(None)
-    present = len([r for r in records if r["status"] == "present"])
-    absent = len([r for r in records if r["status"] == "absent"])
-    total = present + absent
-    percentage = round((present / total) * 100, 2) if total > 0 else 0
-    sessions = len({r.get("session_id") for r in records if r.get("session_id")})
-    return {
-        "sessions": sessions,
-        "present": present,
-        "absent": absent,
-        "percentage": percentage,
-    }
+    return (await read_attendance_stats((attendance_type,), current_user, overall=True))[attendance_type]
 
 
 @api_router.get("/attendance/export")
@@ -4755,94 +4744,24 @@ async def create_uniform_catalog(
 @api_router.get("/uniforms/catalog")
 async def get_uniform_catalog(
     current_user: User = Depends(get_current_user),
+    summary: bool = False,
 ):
-    """
-    Get all active uniform catalogue items with inventory statistics.
-
-    Visible to all authenticated users.
-
-    Statistics:
-        total       = total quantity owned by organisation
-        available   = currently available quantity
-        assigned    = currently assigned quantity
-        not_usable  = under repair + damaged quantity
-    """
-
+    """Full legacy response by default; list screens may request only the cover."""
     catalog = (
         await db.uniform_catalog.find(
-            {"active": True},
-            {"_id": 0},
+            {"active": True}, uniform_list_projection(summary),
         )
         .sort("display_order", 1)
         .to_list(1000)
     )
-
-    result = []
-
-    for item in catalog:
-        catalog_id = item.get("catalog_id")
-
-        # Get all inventory records belonging to this uniform.
-        inventory_items = await db.uniform_inventory.find(
-            {
-                "catalog_id": catalog_id,
-            },
-            {
-                "_id": 0,
-                "total_quantity": 1,
-                "available_quantity": 1,
-                "assigned_quantity": 1,
-                "repair_quantity": 1,
-                "damaged_quantity": 1,
-            },
-        ).to_list(5000)
-
-        # Calculate organisation-wide totals for this uniform.
-        total_quantity = sum(
-            int(inventory.get("total_quantity", 0) or 0)
-            for inventory in inventory_items
-        )
-
-        available_quantity = sum(
-            int(inventory.get("available_quantity", 0) or 0)
-            for inventory in inventory_items
-        )
-
-        assigned_quantity = sum(
-            int(inventory.get("assigned_quantity", 0) or 0)
-            for inventory in inventory_items
-        )
-
-        repair_quantity = sum(
-            int(inventory.get("repair_quantity", 0) or 0)
-            for inventory in inventory_items
-        )
-
-        damaged_quantity = sum(
-            int(inventory.get("damaged_quantity", 0) or 0)
-            for inventory in inventory_items
-        )
-
-        not_usable_quantity = repair_quantity + damaged_quantity
-
-        # Add statistics without changing the existing
-        # catalogue structure.
-        item["stats"] = {
-            "total": total_quantity,
-            "available": available_quantity,
-            "assigned": assigned_quantity,
-            "not_usable": not_usable_quantity,
-        }
-
-        result.append(item)
-
-    return result
+    return await populate_uniform_stats(catalog, db.uniform_inventory)
 
 
 @api_router.get("/uniforms/catalog/{catalog_id}")
 async def get_uniform_catalog_item(
     catalog_id: str,
     current_user: User = Depends(get_current_user),
+    include_images: bool = True,
 ):
     """
     Get complete details for one uniform catalogue item.
@@ -4864,9 +4783,7 @@ async def get_uniform_catalog_item(
             "catalog_id": catalog_id,
             "active": True,
         },
-        {
-            "_id": 0,
-        },
+        {"_id": 0} if include_images else {"_id": 0, "images": 0, "components.image": 0},
     )
 
     if not item:
@@ -7874,14 +7791,17 @@ def normalize_inventory_category(category: str) -> str:
 
 @api_router.get("/inventory")
 async def get_inventory_items(
-    category: Optional[str] = None, current_user: User = Depends(get_current_user)
+    category: Optional[str] = None, current_user: User = Depends(get_current_user),
+    summary: bool = False,
 ):
     query = {"active": True}
     if category is not None:
         query["category"] = normalize_inventory_category(category)
-    return (
-        await db.inventory_items.find(query, {"_id": 0}).sort("name", 1).to_list(None)
-    )
+    fields = {"_id": 0}
+    if summary:
+        fields.update({name: 1 for name in InventoryItem.model_fields if name != "images"})
+        fields["images"] = {"$slice": 1}
+    return await db.inventory_items.find(query, fields).sort("name", 1).to_list(None)
 
 
 @api_router.get("/inventory/my")
@@ -8931,12 +8851,14 @@ async def create_admin():
     await db.password_reset_limits.create_index("expires_at", expireAfterSeconds=0)
     await db.notifications.create_index("created_at", expireAfterSeconds=43200)
     await db.user_sessions.create_index("expires_at", expireAfterSeconds=0)
+    await db.user_sessions.create_index("session_token")
     await db.users.create_index("user_id", unique=True)
     await db.users.create_index("username", unique=True)
     await db.attendance.create_index([("session_id", 1)])
     await db.attendance.create_index([("attendance_type", 1), ("date", -1)])
     await db.attendance.create_index([("date", -1)])
     await db.attendance.create_index([("user_id", 1), ("date", -1)])
+    await db.attendance.create_index([("user_id", 1), ("attendance_type", 1)])
     await db.attendance.create_index([("user_id", 1), ("attendance_id", 1)])
     await db.fees.create_index([("user_id", 1), ("month", 1)], unique=True)
     await db.fees.create_index("fee_id", unique=True)
@@ -8955,6 +8877,7 @@ async def create_admin():
         ]
     )
     await db.notifications.create_index([("user_id", 1)])
+    await db.notifications.create_index([("user_id", 1), ("is_read", 1)])
     await db.notifications.create_index([("user_id", 1), ("notification_id", 1)])
     await db.notifications.create_index([("push_status", 1), ("created_at", 1)])
     await db.notifications.create_index([("created_at", -1)])
@@ -9041,6 +8964,8 @@ api_router.include_router(
 api_router.include_router(create_notification_navigation_router(db, get_current_user))
 api_router.include_router(create_app_release_router())
 app.include_router(api_router)
+app.add_middleware(ReadCompressionMiddleware)
+app.add_middleware(RequestTimingMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[

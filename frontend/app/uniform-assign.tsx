@@ -181,7 +181,7 @@ export default function UniformAssignScreen() {
             const [uniformResponse, membersResponse] =
                 await Promise.all([
                     fetch(
-                        `${apiBase}/uniforms/catalog/${catalogId}`,
+                        `${apiBase}/uniforms/catalog/${encodeURIComponent(catalogId)}?include_images=false`,
                         {
                             method: 'GET',
                             headers: { Authorization: `Bearer ${token}` },
@@ -190,7 +190,7 @@ export default function UniformAssignScreen() {
                     ),
 
                     fetch(
-                        `${apiBase}/attendance/members`,
+                        `${apiBase}/attendance/members?include_picture=false`,
                         {
                             method: 'GET',
                             headers: { Authorization: `Bearer ${token}` },
